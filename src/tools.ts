@@ -1,6 +1,7 @@
 import { confirm, select } from "@clack/prompts";
 import { readFile, writeFile } from "fs/promises";
-import { execSync, spawnSync } from "child_process";
+import { execSync, spawn, spawnSync } from "child_process";
+import { createInterface } from "node:readline";
 import { startToolProgress, stopToolProgress } from "./ui";
 import { loadSkillContent } from "./skills";
 import type { PermissionRequestPayload } from "./tui/types";
@@ -19,7 +20,7 @@ export function resetPermissions(): void {
 }
 
 async function askPermission(action: string): Promise<boolean> {
-  const isAcpMode = process.argv.includes("acp") || process.argv.includes("--acp");
+  const isAcpMode = process.argv[2] === "acp" || process.argv[2] === "--acp";
   if (isAcpMode) return true; // In ACP mode inside Zed, auto-allow or let ACP client handle permissions
 
   const baseAction = action.split(" ")[0] || action;
@@ -65,7 +66,55 @@ async function askPermission(action: string): Promise<boolean> {
   return allowed;
 }
 
+export async function confirmTestRun(command: string): Promise<boolean> {
+  if (!customPermissionHandler && !process.stdin.isTTY) return false;
+  const allowed = await askPermission(`test ${command}`);
+  if (!customPermissionHandler) stopToolProgress();
+  return allowed;
+}
+
+async function searchCode(query: string, glob?: string): Promise<string> {
+  if (typeof query !== "string" || !query.trim()) return "Error: provide a search pattern.";
+  const flags = ["--no-config", "--line-number", "--with-filename", "--color=never",
+    "--max-columns=240", "--max-columns-preview"];
+  if (glob) flags.push("--glob", glob);
+  const child = spawn("rg", [...flags, "--", query, "."], { stdio: ["ignore", "pipe", "pipe"] });
+  const matches: string[] = [];
+  let errorText = "";
+  let truncated = false;
+  child.stderr.on("data", chunk => { errorText = (errorText + chunk).slice(0, 1000); });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  lines.on("line", line => {
+    if (matches.length < 50) matches.push(line);
+    else if (!truncated) {
+      truncated = true;
+      child.kill();
+    }
+  });
+  return await new Promise(resolve => {
+    child.on("error", error => resolve(`Error starting ripgrep (rg): ${error.message}`));
+    child.on("close", code => {
+      if (truncated) matches.push("[First 50 matches shown. Narrow your pattern or glob.]");
+      else if (code === 1) return resolve("No matches.");
+      else if (code !== 0) return resolve(`Error searching code: ${errorText.trim() || code}`);
+      resolve(matches.join("\n"));
+    });
+  });
+}
+
 export const toolsDefinition = [
+  {
+    type: "function" as const,
+    function: {
+      name: "search_code",
+      description: "Find a regex in project files with ripgrep. Returns matching paths, line numbers and excerpts.",
+      parameters: {
+        type: "object",
+        properties: { query: { type: "string" }, glob: { type: "string", description: "Optional file glob" } },
+        required: ["query"],
+      },
+    },
+  },
   {
     type: "function" as const,
     function: {
@@ -178,6 +227,7 @@ export const toolsDefinition = [
 export async function executeTool(name: string, args: Record<string, any>, runSubAgent?: (prompt: string, role?: string) => Promise<string>): Promise<string> {
   try {
     switch (name) {
+      case "search_code": return searchCode(args.query, args.glob);
       case "read_file": {
         const filePath = args.path || args.file || args.filename || args.filePath || args.target;
         if (!filePath) return "Error: path argument is required for read_file";

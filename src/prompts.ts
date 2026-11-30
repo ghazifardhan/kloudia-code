@@ -53,7 +53,7 @@ export async function buildSystemPrompt(settings: Settings, mode: "build" | "pla
 ${modeInstructions}
 
 # Operating Rules
-1. Use available tools (\`read_file\`, \`write_file\`, \`edit_file\`, \`bash\`, \`ls\`, \`cd\`, \`git\`, \`task\`, \`skill\`) to inspect, modify, and verify code.
+1. Use \`search_code\` to locate definitions and callers. Use available tools (\`read_file\`, \`write_file\`, \`edit_file\`, \`bash\`, \`ls\`, \`cd\`, \`git\`, \`task\`, \`skill\`) to inspect, modify, and verify code.
 2. Inspect directory structures or file contents before writing or editing files.
 3. When editing code, preserve surrounding indentation and formatting.
 4. Delegate complex sub-tasks to isolated sub-agents via the \`task\` tool.

@@ -3,7 +3,7 @@ import { Box, Static, Text, useApp, useInput } from "ink";
 import OpenAI from "openai";
 import path from "path";
 import { AcpAgentClient, type AcpProviderId } from "../acp-client";
-import { runAgentLoop } from "../agent";
+import { runCliTurn } from "../turn";
 import { compressContext, estimateTokenCount } from "../compressor";
 import {
   addTaggedFile,
@@ -13,7 +13,7 @@ import {
   removeTaggedFile,
 } from "../context";
 import { runCodeReview } from "../review";
-import { listSessions, loadSession, saveSession } from "../session";
+import { createSessionId, listSessions, loadSession, saveSession } from "../session";
 import { loadSettings, saveSettings, type ProviderType, type Settings } from "../settings";
 import { discoverSkills, loadSkillContent, type SkillMeta } from "../skills";
 import { resetPermissions, setToolPermissionHandler } from "../tools";
@@ -152,6 +152,7 @@ export function App({
   const [projectFiles, setProjectFiles] = useState<string[]>([]);
 
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
+  const [queuedInput, setQueuedInput] = useState<string | null>(null);
   const [isBooting, setIsBooting] = useState(true);
   const [isStreaming, setIsStreaming] = useState(false);
   const [liveText, setLiveText] = useState("");
@@ -198,15 +199,10 @@ export function App({
   useEffect(() => {
     let cancelled = false;
 
-    async function boot() {
-      const [discoveredSkills, files] = await Promise.all([
-        discoverSkills().catch(() => []),
-        listProjectFiles().catch(() => []),
-      ]);
-      if (cancelled) return;
-      setSkills(discoveredSkills);
-      setProjectFiles(files);
+    void discoverSkills().then(items => { if (!cancelled) setSkills(items); }).catch(() => {});
+    void listProjectFiles().then(files => { if (!cancelled) setProjectFiles(files); }).catch(() => {});
 
+    async function boot() {
       let resolvedModel = displayModel;
       let resolvedEmail: string | undefined;
       let resolvedTier: string | undefined;
@@ -273,6 +269,10 @@ export function App({
   // Keep one persistent active useInput so raw mode stays stable across modal/composer swaps,
   // and handle Esc / Ctrl+C cancellation while streaming.
   useInput((input, key) => {
+    if (queuedInput && (key.escape || (key.ctrl && input === "c"))) {
+      setQueuedInput(null);
+      return;
+    }
     if (!isStreaming || pendingPermission) return;
     if (key.escape || (key.ctrl && input === "c")) {
       abortControllerRef.current?.abort();
@@ -403,50 +403,16 @@ export function App({
       };
 
       try {
-        if (isAcpProvider(provider)) {
-          const client = await getOrCreateAcpClient(provider);
-          const { response } = await client.sendPrompt(promptText, {
-            signal: controller.signal,
-            mode,
-            callbacks,
-          });
-          const finalContent = response || accText;
-          const nextHist = [
-            ...history,
-            { role: "user", content: promptText },
-            { role: "assistant", content: finalContent },
-          ];
-          setHistory(nextHist);
-          await saveSession(sessionId, nextHist);
-
-          pushEntry({
-            id: nextId("assistant"),
-            kind: "assistant",
-            provider,
-            model: client.getCurrentModel().name || displayModel,
-            text: finalContent,
-            tools: accTools,
-          });
-        } else {
-          const { response, updatedHistory } = await runAgentLoop(
-            promptText,
-            history,
-            false,
-            controller.signal,
-            mode,
-            sessionId,
-            callbacks
-          );
-          setHistory(updatedHistory);
-          pushEntry({
-            id: nextId("assistant"),
-            kind: "assistant",
-            provider: "openai",
-            model: settingsRef.current.model || "gpt-4o",
-            text: response || accText,
-            tools: accTools,
-          });
-        }
+        const client = isAcpProvider(provider) ? await getOrCreateAcpClient(provider) : undefined;
+        const { response, updatedHistory } = await runCliTurn({
+          prompt: promptText, history, sessionId, client, mode, signal: controller.signal, callbacks,
+        });
+        setHistory(updatedHistory);
+        pushEntry({
+          id: nextId("assistant"), kind: "assistant", provider,
+          model: client?.getCurrentModel().name || displayModel,
+          text: response || accText, tools: accTools,
+        });
       } catch (err: any) {
         if (controller.signal.aborted || err?.message?.includes("cancelled")) {
           if (accText.trim() || accTools.length > 0) {
@@ -631,7 +597,7 @@ export function App({
       }
 
       if (trimmed === "/new") {
-        const freshId = `session-${Date.now()}`;
+        const freshId = createSessionId();
         setSessionId(freshId);
         setHistory([]);
         acpClientRef.current?.resetSession();
@@ -1017,6 +983,12 @@ export function App({
     ]
   );
 
+  useEffect(() => {
+    if (isBooting || queuedInput === null) return;
+    setQueuedInput(null);
+    void handleSubmit(queuedInput);
+  }, [isBooting, queuedInput, handleSubmit]);
+
   const activeColor = getProviderColor(provider);
   const activeHeader =
     provider === "antigravity"
@@ -1035,7 +1007,7 @@ export function App({
         <Box gap={1} paddingX={1} marginBottom={1}>
           <Spinner color={activeColor} />
           <Text dimColor>
-            Connecting to {isAcpProvider(provider) ? `${getProviderDisplayName(provider)} ACP` : "Kloudia"}...
+            Connecting to {isAcpProvider(provider) ? `${getProviderDisplayName(provider)} ACP` : "Kloudia"}...{queuedInput ? " Input queued (Esc to cancel)." : ""}
           </Text>
         </Box>
       )}
@@ -1094,8 +1066,8 @@ export function App({
           commands={commands}
           projectFiles={projectFiles}
           history={promptHistory}
-          disabled={isStreaming || isBooting}
-          onSubmit={handleSubmit}
+          disabled={isStreaming || queuedInput !== null}
+          onSubmit={isBooting ? setQueuedInput : handleSubmit}
           onExit={handleExit}
         />
       )}

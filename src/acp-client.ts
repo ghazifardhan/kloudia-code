@@ -66,6 +66,7 @@ export class AcpAgentClient {
   private child: ChildProcess | null = null;
   private connection: ClientConnection | null = null;
   private initResponse: InitializeResponse | null = null;
+  private contextualizedSession?: ActiveSession;
   private activeSession: ActiveSession | null = null;
   private alwaysAllowedTools: Set<string> = new Set();
   private stderrBuffer: string = "";
@@ -304,7 +305,7 @@ export class AcpAgentClient {
       protocolVersion: PROTOCOL_VERSION,
       clientInfo: {
         name: "kloudia-code",
-        version: pkg.version || "1.14.0",
+        version: pkg.version || "1.15.0",
       },
       clientCapabilities: {},
     });
@@ -566,6 +567,7 @@ export class AcpAgentClient {
   }
 
   resetSession(): void {
+    this.contextualizedSession = undefined;
     this.activeSession?.dispose();
     this.activeSession = null;
   }
@@ -605,6 +607,7 @@ export class AcpAgentClient {
       signal?: AbortSignal;
       mode?: "build" | "plan";
       quiet?: boolean;
+      resumeContext?: string;
       callbacks?: AgentUiCallbacks;
     } = {}
   ): Promise<AcpPromptResult> {
@@ -612,6 +615,10 @@ export class AcpAgentClient {
     const silentConsole = Boolean(options.quiet || callbacks);
     const session = await this.ensureSession(options.mode || "build");
     const blocks = await this.buildPromptBlocks(userPrompt);
+
+    if (this.contextualizedSession !== session && options.resumeContext) {
+      blocks.unshift({ type: "text", text: "Prior conversation notes for reference:\n" + options.resumeContext });
+    }
 
     const onAbort = () => {
       if (this.connection && this.activeSession) {
@@ -713,6 +720,7 @@ export class AcpAgentClient {
       console.log(renderMarkdown(fullText));
     }
 
+    this.contextualizedSession = session;
     return {
       response: fullText,
       acpSessionId: session.sessionId,

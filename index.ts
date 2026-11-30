@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import pc from "picocolors";
-import { runAgentLoop } from "./src/agent";
-import { loadSession, saveSession, listSessions } from "./src/session";
+import { runCliTurn } from "./src/turn";
+import { createSessionId, getSessionWorkspace, loadSession, listSessions } from "./src/session";
 import { loadSettings, type ProviderType } from "./src/settings";
 import { runCodeReview } from "./src/review";
 import { startAcpServer } from "./src/acp";
@@ -76,7 +76,7 @@ async function main() {
     args.splice(modelIdx, 2);
   }
 
-  let sessionId = `session-${Date.now()}`;
+  let sessionId = createSessionId();
   const isNew = args.includes("--new") || args.includes("-n");
   const newIdx = args.findIndex((a) => a === "--new" || a === "-n");
   if (newIdx !== -1) args.splice(newIdx, 1);
@@ -85,11 +85,10 @@ async function main() {
   if (resumeIdx !== -1 && args[resumeIdx + 1]) {
     sessionId = args[resumeIdx + 1]!;
     args.splice(resumeIdx, 2);
-  } else if (!isNew) {
+  } else if (!isNew && args.length === 0) {
+    const workspace = getSessionWorkspace();
     const existingSessions = await listSessions();
-    if (existingSessions.length > 0 && existingSessions[0]) {
-      sessionId = existingSessions[0].id;
-    }
+    sessionId = existingSessions.find((session) => session.workspace === workspace)?.id ?? sessionId;
   }
 
   const history = await loadSession(sessionId);
@@ -99,34 +98,23 @@ async function main() {
   // One-shot non-interactive prompt execution
   if (args.length > 0) {
     const prompt = args.join(" ");
-    if (activeProvider === "antigravity" || activeProvider === "codex") {
-      const acpClient = new AcpAgentClient(activeProvider);
-      try {
-        await acpClient.ensureSession("build");
-        if (cliModel) {
-          try {
-            await acpClient.setModel(cliModel, false);
-          } catch {}
-        }
-        const { response } = await acpClient.sendPrompt(prompt, { mode: "build" });
-        await saveSession(sessionId, [
-          ...history,
-          { role: "user", content: prompt },
-          { role: "assistant", content: response },
-        ]);
-      } finally {
-        await acpClient.close();
+    const client = activeProvider === "openai" ? undefined : new AcpAgentClient(activeProvider);
+    try {
+      if (client && cliModel) {
+        await client.ensureSession("build");
+        try { await client.setModel(cliModel, false); } catch {}
       }
-    } else {
-      const { updatedHistory } = await runAgentLoop(prompt, history, false, undefined, "build", sessionId);
-      await saveSession(sessionId, updatedHistory);
+      const { failed } = await runCliTurn({ prompt, history, sessionId, client, mode: "build" });
+      if (failed) process.exitCode = 1;
+    } finally {
+      await client?.close();
     }
-    process.exit(0);
+    process.exit(process.exitCode ?? 0);
   }
 
   // Interactive Claude Code-style Ink TUI
   await startInkTui({
-    version: pkg.version || "1.14.0",
+    version: pkg.version || "1.15.0",
     initialSessionId: sessionId,
     initialHistory: history,
     initialSettings: settings,

@@ -29,6 +29,10 @@ kloudia
 - **Skills Engine Integration**: Auto-discovers `SKILL.md` instruction files globally (`~/.agents/skills`, `~/.config/kloudia/skills`) and locally (`.kloudia/skills`).
 - **Session Persistence**: Auto-saves conversation turns to disk per session ID. Easily list and resume sessions anytime.
 - **Project Memory Injection**: Auto-loads `.kloudia/MEMORY.md`, `CLAUDE.md`, or `AGENTS.md` into the system prompt context.
+- **Code search** uses ripgrep (`rg` on PATH) to find a regex or identifier and return up to 50 matching lines, with paths and line numbers. Available to the built-in agent and its sub-agents.
+- **Startup** accepts typing while project files, skills, and the ACP connection load. Press Enter to queue input during connection or Esc to cancel the queue.
+- **Session summaries** retain the last three completed turns with task, outcome, changed files, and verification. Kloudia supplies this context on the first prompt of a resumed ACP connection.
+- **Related tests** compare Git working tree changes before and after each build turn. Kloudia offers matching JS/TS tests in the same package, matching pytest files, and Go package tests. The transcript shows the command and outcome. Noninteractive runs report tests that require approval.
 - **Core Native Toolset**: Integrated capabilities for `read_file`, `write_file`, `edit_file`, `bash`, `ls`, `cd`, `git`, `task`, and `skill`.
 
 ---
@@ -52,16 +56,25 @@ Create or update your global settings file at `~/.config/kloudia/settings.json`:
 ## 💻 Usage & Commands
 
 ### Interactive REPL Mode
+
+Kloudia opens the most recently updated session in the current Git worktree. Outside Git, it uses the current directory. If there is no matching session, Kloudia starts a new one. Use `kloudia --new` to start fresh at any time.
+
 ```bash
 kloudia
 ```
 
 ### Direct Single-Shot Execution
+
+One-shot prompts start with a fresh session by default. Pass `--resume <session_id>` to select a saved session explicitly.
+
 ```bash
 kloudia "Inspect index.ts and fix failing tests"
 ```
 
 ### Resume Session
+
+Older sessions without workspace metadata remain available through `kloudia sessions`, `/sessions`, and `--resume`.
+
 ```bash
 kloudia --resume <session_id>
 # or
