@@ -1,0 +1,68 @@
+export interface PermissionOption {
+  optionId: string;
+  name: string;
+  kind?: string;
+}
+
+export interface PermissionRequestPayload {
+  title: string;
+  detail?: string;
+  options: PermissionOption[];
+}
+
+export interface AgentUiCallbacks {
+  onChunk?: (delta: string) => void;
+  onThought?: (delta: string) => void;
+  onToolStart?: (toolCallId: string, title: string, detail?: string) => void;
+  onToolUpdate?: (
+    toolCallId: string,
+    status: "running" | "completed" | "failed",
+    title?: string,
+    detail?: string
+  ) => void;
+  onPermissionRequest?: (req: PermissionRequestPayload) => Promise<string>;
+  onStatus?: (message: string) => void;
+}
+
+export interface ToolRunItem {
+  id: string;
+  title: string;
+  detail?: string;
+  status: "running" | "completed" | "failed";
+  startedAt: number;
+  endedAt?: number;
+}
+
+export type TranscriptEntry =
+  | {
+      id: string;
+      kind: "banner";
+      version: string;
+      provider: "openai" | "antigravity" | "codex";
+      model: string;
+      accountEmail?: string;
+      accountTier?: string;
+      cwd: string;
+      sessionId: string;
+      loadedMessages: number;
+    }
+  | {
+      id: string;
+      kind: "user";
+      text: string;
+    }
+  | {
+      id: string;
+      kind: "assistant";
+      provider: "openai" | "antigravity" | "codex";
+      model?: string;
+      text: string;
+      tools: ToolRunItem[];
+      thoughtPreview?: string;
+    }
+  | {
+      id: string;
+      kind: "notice";
+      tone: "info" | "success" | "warn" | "error";
+      text: string;
+    };

@@ -3,8 +3,16 @@ import { readFile, writeFile } from "fs/promises";
 import { execSync, spawnSync } from "child_process";
 import { startToolProgress, stopToolProgress } from "./ui";
 import { loadSkillContent } from "./skills";
+import type { PermissionRequestPayload } from "./tui/types";
 
 let alwaysAllowMap: Set<string> = new Set();
+let customPermissionHandler: ((req: PermissionRequestPayload) => Promise<string>) | null = null;
+
+export function setToolPermissionHandler(
+  handler: ((req: PermissionRequestPayload) => Promise<string>) | null
+): void {
+  customPermissionHandler = handler;
+}
 
 export function resetPermissions(): void {
   alwaysAllowMap.clear();
@@ -14,8 +22,24 @@ async function askPermission(action: string): Promise<boolean> {
   const isAcpMode = process.argv.includes("acp") || process.argv.includes("--acp");
   if (isAcpMode) return true; // In ACP mode inside Zed, auto-allow or let ACP client handle permissions
 
-  const baseAction = action.split(" ")[0];
+  const baseAction = action.split(" ")[0] || action;
   if (alwaysAllowMap.has(baseAction)) return true;
+
+  if (customPermissionHandler) {
+    const decision = await customPermissionHandler({
+      title: action,
+      options: [
+        { optionId: "yes", name: "Yes, allow once", kind: "allow_once" },
+        { optionId: "always", name: "Always allow for this session", kind: "allow_always" },
+        { optionId: "no", name: "No, deny", kind: "reject_once" },
+      ],
+    });
+    if (decision === "always") {
+      alwaysAllowMap.add(baseAction);
+      return true;
+    }
+    return decision === "yes";
+  }
 
   stopToolProgress();
 

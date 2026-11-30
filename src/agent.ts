@@ -6,6 +6,8 @@ import { buildSystemPrompt } from "./prompts";
 import { startToolProgress, stopToolProgress, renderMarkdown } from "./ui";
 import { getTaggedFiles, isImageFile, fileToDataUri } from "./context";
 import { saveSession } from "./session";
+import { truncateHistoricalToolOutputs, compressContext, estimateTokenCount } from "./compressor";
+import type { AgentUiCallbacks } from "./tui/types";
 
 export async function runAgentLoop(
   userPrompt: string | any[],
@@ -13,8 +15,10 @@ export async function runAgentLoop(
   quiet: boolean = false,
   signal?: AbortSignal,
   mode: "build" | "plan" = "build",
-  sessionId?: string
+  sessionId?: string,
+  callbacks?: AgentUiCallbacks
 ): Promise<{ response: string; updatedHistory: any[] }> {
+  const silentConsole = quiet || Boolean(callbacks);
   const settings = await loadSettings();
   const client = new OpenAI({
     apiKey: settings.apiKey || "dummy",
@@ -56,11 +60,40 @@ export async function runAgentLoop(
     }
   }
 
-  const messages: any[] = [
+  let workingHistory = truncateHistoricalToolOutputs(history);
+
+  let messages: any[] = [
     { role: "system", content: systemPrompt },
-    ...history,
+    ...workingHistory,
     { role: "user", content: userContent },
   ];
+
+  const maxTokens = settings.maxContextTokens || 20000;
+  const initialTokens = estimateTokenCount(messages);
+
+  if (settings.autoCompress && initialTokens > maxTokens && workingHistory.length > 6) {
+    if (!silentConsole) {
+      console.log(pc.gray(`\n⚡ [Context Compressor] High token count detected (${initialTokens} tokens). Compressing history...`));
+    } else {
+      callbacks?.onStatus?.(`Compressing context (${initialTokens} tokens)...`);
+    }
+    const compResult = await compressContext(workingHistory, client, settings.model || "gpt-4o");
+    if (compResult.isCompressed) {
+      workingHistory = compResult.compressedHistory;
+      messages = [
+        { role: "system", content: systemPrompt },
+        ...workingHistory,
+        { role: "user", content: userContent },
+      ];
+      if (!silentConsole) {
+        console.log(pc.gray(`⚡ Context compressed: ${compResult.tokenBefore} ➔ ${compResult.tokenAfter} tokens (${Math.round((1 - compResult.tokenAfter / compResult.tokenBefore) * 100)}% reduction)\n`));
+      } else {
+        callbacks?.onStatus?.(
+          `Context compressed: ${compResult.tokenBefore} -> ${compResult.tokenAfter} tokens`
+        );
+      }
+    }
+  }
 
   // Save session immediately after adding user prompt
   if (sessionId) {
@@ -74,7 +107,7 @@ export async function runAgentLoop(
       throw new Error("Prompt cancelled by user.");
     }
 
-    if (!quiet) {
+    if (!silentConsole) {
       startToolProgress("Thinking...");
     }
 
@@ -94,13 +127,14 @@ export async function runAgentLoop(
       );
 
       for await (const chunk of stream) {
-        if (!spinnerStopped && !quiet) {
+        if (!spinnerStopped && !silentConsole) {
           stopToolProgress();
           spinnerStopped = true;
         }
         const delta = chunk.choices[0]?.delta;
         if (delta?.content) {
           fullContent += delta.content;
+          callbacks?.onChunk?.(delta.content);
         }
         if (delta?.tool_calls) {
           for (const tc of delta.tool_calls) {
@@ -115,19 +149,19 @@ export async function runAgentLoop(
         }
       }
     } catch (err: any) {
-      if (!spinnerStopped && !quiet) {
+      if (!spinnerStopped && !silentConsole) {
         stopToolProgress();
         spinnerStopped = true;
       }
       throw err;
     }
 
-    if (!spinnerStopped && !quiet) {
+    if (!spinnerStopped && !silentConsole) {
       stopToolProgress();
       spinnerStopped = true;
     }
 
-    if (fullContent && !quiet) {
+    if (fullContent && !silentConsole) {
       if (!isHeaderPrinted) {
         console.log(`\n${pc.bold(pc.magenta("✦ Kloudia"))}`);
         isHeaderPrinted = true;
@@ -168,14 +202,23 @@ export async function runAgentLoop(
         args = JSON.parse(rawArgs);
       } catch {}
 
-      if (!quiet) {
+      const toolCallId = call.id || `tool-${Date.now()}`;
+      if (!silentConsole) {
         startToolProgress(toolName, rawArgs);
+      } else {
+        callbacks?.onToolStart?.(toolCallId, toolName, rawArgs);
       }
       const result = await executeTool(toolName, args, async (subPrompt, role) => {
         return await runSubAgent(subPrompt, role);
       });
-      if (!quiet) {
-        stopToolProgress(toolName, rawArgs, !result.startsWith("Permission denied") && !result.startsWith("Tool error") && !result.startsWith("Error"));
+      const succeeded =
+        !result.startsWith("Permission denied") &&
+        !result.startsWith("Tool error") &&
+        !result.startsWith("Error");
+      if (!silentConsole) {
+        stopToolProgress(toolName, rawArgs, succeeded);
+      } else {
+        callbacks?.onToolUpdate?.(toolCallId, succeeded ? "completed" : "failed", toolName, rawArgs);
       }
 
       messages.push({

@@ -3,6 +3,7 @@ import { appendFileSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
 import { runAgentLoop } from "./agent";
+import pkg from "../package.json";
 
 const LOG_FILE = join(homedir(), ".config", "kloudia", "acp-debug.log");
 function debugLog(msg: string) {
@@ -67,7 +68,7 @@ export async function startAcpServer(): Promise<void> {
           },
           serverInfo: {
             name: "Kloudia ACP Server",
-            version: "1.5.3",
+            version: pkg.version || "1.14.0",
           },
         });
         return;
