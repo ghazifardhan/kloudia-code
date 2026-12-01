@@ -20,6 +20,7 @@ import {
 import { loadSettings, saveSettings } from "./settings";
 import { renderMarkdown, startToolProgress, stopToolProgress } from "./ui";
 import { getTaggedFiles, isImageFile } from "./context";
+import { buildSimpleDiff, type DiffSummary } from "./tui/diff";
 import type { AgentUiCallbacks, PermissionRequestPayload } from "./tui/types";
 import pkg from "../package.json";
 
@@ -34,6 +35,21 @@ export interface AcpModelOption {
   modelId: string;
   name: string;
   description?: string | null;
+}
+
+export interface AcpConfigChoice {
+  value: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface AcpConfigOption {
+  id: string;
+  name: string;
+  category?: string;
+  description?: string | null;
+  currentValue: string;
+  options: AcpConfigChoice[];
 }
 
 export interface AcpAccountInfo {
@@ -75,6 +91,7 @@ export class AcpAgentClient {
   private authMethodId?: string;
   private availableModels: AcpModelOption[] = [];
   private currentModelId?: string;
+  private configOptions: AcpConfigOption[] = [];
   private permissionHandler: ((req: PermissionRequestPayload) => Promise<string>) | null = null;
 
   constructor(provider: AcpProviderId = "antigravity") {
@@ -107,6 +124,62 @@ export class AcpAgentClient {
 
   getAvailableModels(): AcpModelOption[] {
     return this.availableModels;
+  }
+
+  getConfigOptions(): AcpConfigOption[] {
+    return this.configOptions;
+  }
+
+  getEffortConfig(): AcpConfigOption | undefined {
+    return this.configOptions.find(
+      (c) =>
+        c.category === "thought_level" ||
+        c.id === "thought_level" ||
+        c.id === "reasoning_effort"
+    );
+  }
+
+  getCurrentEffort(): string | undefined {
+    return this.getEffortConfig()?.currentValue;
+  }
+
+  private normalizeConfigOptions(raw: any): AcpConfigOption[] {
+    if (!Array.isArray(raw)) return [];
+    const result: AcpConfigOption[] = [];
+    for (const item of raw) {
+      if (!item || typeof item.id !== "string" || !Array.isArray(item.options)) continue;
+      const flatOptions: AcpConfigChoice[] = [];
+      for (const opt of item.options) {
+        if (opt && typeof opt.value === "string") {
+          flatOptions.push({
+            value: opt.value,
+            name: typeof opt.name === "string" ? opt.name : opt.value,
+            description: opt.description ?? null,
+          });
+        } else if (opt && Array.isArray(opt.options)) {
+          for (const sub of opt.options) {
+            if (sub && typeof sub.value === "string") {
+              flatOptions.push({
+                value: sub.value,
+                name: typeof sub.name === "string" ? sub.name : sub.value,
+                description: sub.description ?? null,
+              });
+            }
+          }
+        }
+      }
+      if (flatOptions.length > 0) {
+        result.push({
+          id: item.id,
+          name: typeof item.name === "string" ? item.name : item.id,
+          category: typeof item.category === "string" ? item.category : undefined,
+          description: item.description ?? null,
+          currentValue: typeof item.currentValue === "string" ? item.currentValue : flatOptions[0]!.value,
+          options: flatOptions,
+        });
+      }
+    }
+    return result;
   }
 
   getCurrentModel(): { modelId?: string; name?: string } {
@@ -305,7 +378,7 @@ export class AcpAgentClient {
       protocolVersion: PROTOCOL_VERSION,
       clientInfo: {
         name: "kloudia-code",
-        version: pkg.version || "1.15.0",
+        version: pkg.version || "1.16.0",
       },
       clientCapabilities: {},
     });
@@ -340,9 +413,12 @@ export class AcpAgentClient {
     let selectedOptionId: string | undefined;
 
     if (this.permissionHandler) {
+      const { diff, command } = this.extractPermissionPreview(params.toolCall);
       selectedOptionId = await this.permissionHandler({
         title: toolTitle,
         detail: params.toolCall?.kind || undefined,
+        diff,
+        command,
         options: params.options.map((opt) => ({
           optionId: opt.optionId,
           name: opt.name,
@@ -386,6 +462,41 @@ export class AcpAgentClient {
         optionId: selectedOptionId || params.options[0]?.optionId || "",
       },
     };
+  }
+
+  private extractPermissionPreview(toolCall: any): { diff?: DiffSummary; command?: string } {
+    let diff: DiffSummary | undefined;
+    let command: string | undefined;
+
+    if (Array.isArray(toolCall?.content)) {
+      for (const item of toolCall.content) {
+        if (item?.type === "diff" && typeof item.newText === "string") {
+          diff = buildSimpleDiff(
+            typeof item.oldText === "string" ? item.oldText : "",
+            item.newText,
+            typeof item.path === "string" ? item.path : undefined
+          );
+          break;
+        }
+      }
+    }
+
+    const rawInput = toolCall?.rawInput;
+    if (rawInput && typeof rawInput === "object") {
+      if (!command) {
+        const cmd = rawInput.command || rawInput.CommandLine || rawInput.cmd;
+        if (typeof cmd === "string" && cmd.trim()) {
+          command = cmd.trim();
+        } else if (Array.isArray(cmd)) {
+          command = cmd.join(" ");
+        }
+      }
+      if (!diff && typeof rawInput.newString === "string" && typeof rawInput.oldString === "string") {
+        diff = buildSimpleDiff(rawInput.oldString, rawInput.newString, rawInput.path || rawInput.filePath);
+      }
+    }
+
+    return { diff, command };
   }
 
   async authenticateWithMethod(methodId: string): Promise<AcpAccountInfo> {
@@ -513,6 +624,9 @@ export class AcpAgentClient {
       if (resp?.models?.currentModelId) {
         this.currentModelId = resp.models.currentModelId;
       }
+      if (resp?.configOptions) {
+        this.configOptions = this.normalizeConfigOptions(resp.configOptions);
+      }
       this.accountTier = this.extractTier(resp?._meta) || this.accountTier;
       await this.getAccountInfo();
 
@@ -566,6 +680,31 @@ export class AcpAgentClient {
     }
   }
 
+  async setConfigOption(configId: string, value: string): Promise<AcpConfigOption[]> {
+    if (!this.activeSession) {
+      await this.ensureSession();
+    }
+    if (!this.connection || !this.activeSession) {
+      throw new Error("ACP session is not active.");
+    }
+
+    const res: any = await this.connection.agent.request("session/set_config_option", {
+      sessionId: this.activeSession.sessionId,
+      configId,
+      value,
+    });
+
+    if (res?.configOptions) {
+      this.configOptions = this.normalizeConfigOptions(res.configOptions);
+    } else {
+      this.configOptions = this.configOptions.map((c) =>
+        c.id === configId ? { ...c, currentValue: value } : c
+      );
+    }
+
+    return this.configOptions;
+  }
+
   resetSession(): void {
     this.contextualizedSession = undefined;
     this.activeSession?.dispose();
@@ -599,6 +738,32 @@ export class AcpAgentClient {
     }
 
     return blocks;
+  }
+
+  private extractToolUpdateOutput(update: any): string | undefined {
+    const parts: string[] = [];
+    if (Array.isArray(update?.content)) {
+      for (const item of update.content) {
+        if (item?.type === "content" && item?.content?.type === "text" && typeof item.content.text === "string") {
+          parts.push(item.content.text);
+        } else if (item?.type === "text" && typeof item.text === "string") {
+          parts.push(item.text);
+        } else if (item?.type === "diff" && typeof item.path === "string") {
+          parts.push(`Modified ${item.path}`);
+        }
+      }
+    }
+    if (parts.length > 0) {
+      return parts.join("\n").trim();
+    }
+    if (typeof update?.rawOutput === "string" && update.rawOutput.trim()) {
+      return update.rawOutput.trim();
+    }
+    if (update?.rawOutput && typeof update.rawOutput === "object") {
+      if (typeof update.rawOutput.output === "string") return update.rawOutput.output.trim();
+      if (typeof update.rawOutput.stdout === "string") return update.rawOutput.stdout.trim();
+    }
+    return undefined;
   }
 
   async sendPrompt(
@@ -685,14 +850,15 @@ export class AcpAgentClient {
           }
         } else if (update.sessionUpdate === "tool_call_update") {
           const title = update.title || activeToolTitles.get(update.toolCallId) || "tool";
+          const extractedOutput = this.extractToolUpdateOutput(update);
           if (update.status === "completed" || update.status === "failed") {
-            callbacks?.onToolUpdate?.(update.toolCallId, update.status, title);
+            callbacks?.onToolUpdate?.(update.toolCallId, update.status, title, undefined, extractedOutput);
             if (!silentConsole) {
               stopToolProgress(title, undefined, update.status !== "failed");
               spinnerStopped = true;
             }
           } else if (update.status === "in_progress") {
-            callbacks?.onToolUpdate?.(update.toolCallId, "running", title);
+            callbacks?.onToolUpdate?.(update.toolCallId, "running", title, undefined, extractedOutput);
           }
         }
       }

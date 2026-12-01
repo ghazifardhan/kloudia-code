@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Box, Text, useInput } from "ink";
 import type { PermissionRequestPayload } from "../types";
+import { DiffBlock } from "./DiffBlock";
 
 export interface PermissionPromptProps {
   request: PermissionRequestPayload;
@@ -62,8 +63,18 @@ export function PermissionPrompt({ request, onResolve }: PermissionPromptProps) 
           {request.title}
         </Text>
       </Box>
-      {request.detail && (
-        <Text dimColor>Kind: {request.detail}</Text>
+      {request.detail && <Text dimColor>Kind: {request.detail}</Text>}
+
+      {request.command && (
+        <Box marginTop={1} paddingX={1} borderStyle="single" borderColor="gray">
+          <Text color="cyan">$ {request.command}</Text>
+        </Box>
+      )}
+
+      {request.diff && request.diff.lines.length > 0 && (
+        <Box marginTop={1} flexDirection="column">
+          <DiffBlock diff={request.diff} maxLines={14} />
+        </Box>
       )}
 
       <Box flexDirection="column" marginTop={1}>

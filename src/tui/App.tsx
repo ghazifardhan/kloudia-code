@@ -18,11 +18,20 @@ import { loadSettings, saveSettings, type ProviderType, type Settings } from "..
 import { discoverSkills, loadSkillContent, type SkillMeta } from "../skills";
 import { resetPermissions, setToolPermissionHandler } from "../tools";
 import { Composer, type SlashCommandItem } from "./components/Composer";
+import { ContextModal } from "./components/ContextModal";
 import { MessageView, ToolItemRow } from "./components/MessageView";
 import { PermissionPrompt } from "./components/PermissionPrompt";
 import { SelectModal, type SelectOption } from "./components/SelectModal";
 import { Spinner } from "./components/Spinner";
+import { ElapsedTimer } from "./components/ElapsedTimer";
 import { StatusBar } from "./components/StatusBar";
+import {
+  copyToClipboard,
+  extractCodeBlocks,
+  getGitDiffOutput,
+  getGitModifiedFiles,
+} from "./actions";
+import { parseUnifiedDiff } from "./diff";
 import type {
   AgentUiCallbacks,
   PermissionRequestPayload,
@@ -41,12 +50,22 @@ export interface AppProps {
 }
 
 interface ActiveModalState {
-  kind: "model" | "provider" | "login" | "sessions";
+  kind:
+    | "model"
+    | "provider"
+    | "login"
+    | "sessions"
+    | "palette"
+    | "effort"
+    | "config"
+    | "config_value"
+    | "copy";
   title: string;
   subtitle?: string;
   options: SelectOption[];
   searchable?: boolean;
   targetAcpProvider?: AcpProviderId;
+  configId?: string;
 }
 
 function isAcpProvider(p: ProviderType): p is AcpProviderId {
@@ -146,19 +165,28 @@ export function App({
   }, []);
   const [accountEmail, setAccountEmail] = useState<string | undefined>();
   const [accountTier, setAccountTier] = useState<string | undefined>();
+  const [effort, setEffort] = useState<string | undefined>();
   const [taggedCount, setTaggedCount] = useState<number>(() => getTaggedFiles().length);
+  const [contextModalOpen, setContextModalOpen] = useState(false);
+  const [contextTaggedFiles, setContextTaggedFiles] = useState<string[]>([]);
+  const [contextGitModified, setContextGitModified] = useState<string[]>([]);
+  const copyCandidatesRef = useRef<Map<string, string>>(new Map());
 
   const [skills, setSkills] = useState<SkillMeta[]>([]);
   const [projectFiles, setProjectFiles] = useState<string[]>([]);
 
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
-  const [queuedInput, setQueuedInput] = useState<string | null>(null);
+  const [queuedPrompts, setQueuedPrompts] = useState<string[]>([]);
+  const [expandedDetails, setExpandedDetails] = useState(false);
   const [isBooting, setIsBooting] = useState(true);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [streamStartedAt, setStreamStartedAt] = useState<number | null>(null);
   const [liveText, setLiveText] = useState("");
   const [liveThought, setLiveThought] = useState("");
   const [liveStatus, setLiveStatus] = useState("");
   const [liveTools, setLiveTools] = useState<ToolRunItem[]>([]);
+
+  const handleSubmitRef = useRef<(raw: string) => Promise<void>>(async () => {});
 
   const [pendingPermission, setPendingPermission] =
     useState<PendingPermissionState | null>(null);
@@ -219,6 +247,7 @@ export function App({
           }
           const acc = await client.getAccountInfo();
           const mod = client.getCurrentModel();
+          const curEffort = client.getCurrentEffort();
           resolvedEmail = acc.email;
           resolvedTier = acc.tier;
           resolvedModel = mod.name || mod.modelId || resolvedModel;
@@ -226,6 +255,7 @@ export function App({
             setAccountEmail(resolvedEmail);
             setAccountTier(resolvedTier);
             setDisplayModel(resolvedModel);
+            setEffort(curEffort);
           }
         } catch (err: any) {
           bootWarning = `${getProviderDisplayName(provider)} ACP not ready: ${err.message} (run /login)`;
@@ -266,31 +296,67 @@ export function App({
     };
   }, []);
 
-  // Keep one persistent active useInput so raw mode stays stable across modal/composer swaps,
-  // and handle Esc / Ctrl+C cancellation while streaming.
-  useInput((input, key) => {
-    if (queuedInput && (key.escape || (key.ctrl && input === "c"))) {
-      setQueuedInput(null);
+  // Keep one persistent active useInput so raw mode stays stable across modal/composer swaps.
+  useInput(() => {});
+
+  const toggleMode = useCallback(() => {
+    setMode((prev) => {
+      const next = prev === "build" ? "plan" : "build";
+      pushNotice(
+        next === "plan" ? "warn" : "success",
+        next === "plan"
+          ? "Switched to PLAN mode (read-only architectural planning)."
+          : "Switched to BUILD mode (full tool access unlocked)."
+      );
+      return next;
+    });
+  }, [pushNotice]);
+
+  const toggleDetails = useCallback(() => {
+    setExpandedDetails((prev) => !prev);
+    if (process.stdout.isTTY) {
+      process.stdout.write("\x1B[2J\x1B[3J\x1B[H");
+    }
+    setResizeKey((k) => k + 1);
+  }, []);
+
+  const handleCancelStream = useCallback(() => {
+    setQueuedPrompts([]);
+    abortControllerRef.current?.abort();
+  }, []);
+
+  const handleEscape = useCallback(() => {
+    if (queuedPrompts.length > 0) {
+      setQueuedPrompts([]);
       return;
     }
-    if (!isStreaming || pendingPermission) return;
-    if (key.escape || (key.ctrl && input === "c")) {
+    if (isStreaming && !pendingPermission) {
       abortControllerRef.current?.abort();
     }
-  });
+  }, [isStreaming, pendingPermission, queuedPrompts.length]);
+
+  const enqueuePrompt = useCallback((text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setQueuedPrompts((prev) => [...prev, trimmed]);
+  }, []);
 
   const commands = useMemo<SlashCommandItem[]>(() => {
     return [
       { value: "/model", description: "Select or switch active model" },
+      { value: "/effort", description: "Set reasoning/thinking effort (ACP)" },
+      { value: "/config", description: "Configure ACP session options (effort, fast-mode, mode)" },
       { value: "/provider", description: "Switch provider (antigravity | codex | openai)" },
       { value: "/login", description: "Authenticate with Antigravity or Codex via ACP" },
-      { value: "/plan", description: "Switch to Read-Only PLAN mode" },
-      { value: "/build", description: "Switch to full BUILD mode" },
+      { value: "/plan", description: "Switch to Read-Only PLAN mode (Shift+Tab)" },
+      { value: "/build", description: "Switch to full BUILD mode (Shift+Tab)" },
+      { value: "/context", description: "Interactive context manager & token meter" },
+      { value: "/copy", description: "Copy last response or code block to clipboard" },
+      { value: "/diff", description: "Show colorized git diff in transcript" },
       { value: "/new", description: "Start a fresh conversation session" },
       { value: "/sessions", description: "Browse and resume saved sessions" },
       { value: "/tag", description: "Tag a file into context (/tag <path>)" },
       { value: "/untag", description: "Remove a tagged file (/untag <path>)" },
-      { value: "/context", description: "Show context stats or /context clear" },
       { value: "/compact", description: "Compress conversation history" },
       { value: "/review", description: "Run AI code review on git diff" },
       { value: "/reset-permissions", description: "Reset session tool permissions" },
@@ -303,6 +369,32 @@ export function App({
       })),
     ];
   }, [skills]);
+
+  const openCommandPalette = useCallback(() => {
+    setActiveModal({
+      kind: "palette",
+      title: "Command Palette",
+      subtitle: "Search commands, shortcuts, or skills",
+      searchable: true,
+      options: [
+        {
+          value: "__toggle_mode",
+          label: `Switch to ${mode === "build" ? "PLAN" : "BUILD"} mode`,
+          description: "Shift+Tab",
+        },
+        {
+          value: "__toggle_details",
+          label: `${expandedDetails ? "Collapse" : "Expand"} tool outputs & thinking`,
+          description: "Ctrl+O",
+        },
+        ...commands.map((c) => ({
+          value: c.value,
+          label: c.value,
+          description: c.description,
+        })),
+      ],
+    });
+  }, [commands, expandedDetails, mode]);
 
   const handleExit = useCallback(async () => {
     await acpClientRef.current?.close().catch(() => {});
@@ -317,6 +409,7 @@ export function App({
       const mod = client.getCurrentModel();
       setAccountEmail(acc.email);
       setAccountTier(acc.tier);
+      setEffort(client.getCurrentEffort());
       setDisplayModel(mod.name || mod.modelId || `${target} (acp)`);
       return { acc, mod, client };
     },
@@ -332,6 +425,7 @@ export function App({
       abortControllerRef.current = controller;
 
       setIsStreaming(true);
+      setStreamStartedAt(Date.now());
       setLiveText("");
       setLiveThought("");
       setLiveStatus("");
@@ -348,13 +442,7 @@ export function App({
         },
         onThought: (delta) => {
           accThought += delta;
-          const lastLine =
-            accThought
-              .split("\n")
-              .map((l) => l.trim())
-              .filter(Boolean)
-              .slice(-1)[0] || "";
-          setLiveThought(lastLine.slice(0, 100));
+          setLiveThought(accThought);
         },
         onStatus: (msg) => {
           setLiveStatus(msg);
@@ -370,7 +458,7 @@ export function App({
           accTools = [...accTools, item];
           setLiveTools(accTools);
         },
-        onToolUpdate: (toolCallId, status, title, detail) => {
+        onToolUpdate: (toolCallId, status, title, detail, output) => {
           const idx = accTools.findIndex((t) => t.id === toolCallId);
           if (idx >= 0) {
             const existing = accTools[idx]!;
@@ -381,6 +469,7 @@ export function App({
                     status,
                     title: title || existing.title,
                     detail: detail ?? existing.detail,
+                    output: output ?? existing.output,
                     endedAt: status === "running" ? existing.endedAt : Date.now(),
                   }
                 : t
@@ -392,6 +481,7 @@ export function App({
                 id: toolCallId,
                 title: title || "tool",
                 detail,
+                output,
                 status,
                 startedAt: Date.now(),
                 endedAt: status === "running" ? undefined : Date.now(),
@@ -412,9 +502,11 @@ export function App({
           id: nextId("assistant"), kind: "assistant", provider,
           model: client?.getCurrentModel().name || displayModel,
           text: response || accText, tools: accTools,
+          thoughtPreview: accThought.trim() || undefined,
         });
       } catch (err: any) {
         if (controller.signal.aborted || err?.message?.includes("cancelled")) {
+          setQueuedPrompts([]);
           if (accText.trim() || accTools.length > 0) {
             pushEntry({
               id: nextId("assistant"),
@@ -423,6 +515,7 @@ export function App({
               model: displayModel,
               text: accText,
               tools: accTools,
+              thoughtPreview: accThought.trim() || undefined,
             });
           }
           pushNotice("warn", "Prompt cancelled.");
@@ -434,6 +527,7 @@ export function App({
       } finally {
         abortControllerRef.current = null;
         setIsStreaming(false);
+        setStreamStartedAt(null);
         setLiveText("");
         setLiveThought("");
         setLiveStatus("");
@@ -449,6 +543,94 @@ export function App({
       setActiveModal(null);
       if (!modal) return;
 
+      if (modal.kind === "palette") {
+        if (value === "__toggle_mode") {
+          toggleMode();
+          return;
+        }
+        if (value === "__toggle_details") {
+          toggleDetails();
+          return;
+        }
+        if (isBooting || isStreaming) {
+          enqueuePrompt(value);
+          return;
+        }
+        void handleSubmitRef.current(value);
+        return;
+      }
+
+      if (modal.kind === "effort") {
+        const target = modal.targetAcpProvider || (isAcpProvider(provider) ? provider : "antigravity");
+        const configId = modal.configId || "thought_level";
+        try {
+          const client = await getOrCreateAcpClient(target);
+          await client.setConfigOption(configId, value);
+          setEffort(client.getCurrentEffort() || value);
+          pushNotice("success", `${getProviderDisplayName(target)} effort set to ${value}`);
+        } catch (err: any) {
+          pushNotice("error", `Failed to set effort: ${err.message}`);
+        }
+        return;
+      }
+
+      if (modal.kind === "config") {
+        const target = modal.targetAcpProvider || (isAcpProvider(provider) ? provider : "antigravity");
+        try {
+          const client = await getOrCreateAcpClient(target);
+          const cfg = client.getConfigOptions().find((c) => c.id === value);
+          if (!cfg) return;
+          setActiveModal({
+            kind: "config_value",
+            title: `${cfg.name}`,
+            subtitle: cfg.description || `Current: ${cfg.currentValue}`,
+            searchable: cfg.options.length > 8,
+            targetAcpProvider: target,
+            configId: cfg.id,
+            options: cfg.options.map((opt) => ({
+              value: opt.value,
+              label: opt.name,
+              description: opt.description || opt.value,
+              isCurrent: opt.value === cfg.currentValue,
+            })),
+          });
+        } catch (err: any) {
+          pushNotice("error", `Failed to open config option: ${err.message}`);
+        }
+        return;
+      }
+
+      if (modal.kind === "config_value") {
+        const target = modal.targetAcpProvider || (isAcpProvider(provider) ? provider : "antigravity");
+        const configId = modal.configId;
+        if (!configId) return;
+        try {
+          const client = await getOrCreateAcpClient(target);
+          await client.setConfigOption(configId, value);
+          setEffort(client.getCurrentEffort());
+          const updatedMod = client.getCurrentModel();
+          if (updatedMod.name || updatedMod.modelId) {
+            setDisplayModel(updatedMod.name || updatedMod.modelId || displayModel);
+          }
+          pushNotice("success", `Updated ${configId} -> ${value}`);
+        } catch (err: any) {
+          pushNotice("error", `Failed to update ${configId}: ${err.message}`);
+        }
+        return;
+      }
+
+      if (modal.kind === "copy") {
+        const content = copyCandidatesRef.current.get(value);
+        if (!content) return;
+        const ok = copyToClipboard(content);
+        if (ok) {
+          pushNotice("success", `Copied to clipboard (${content.length.toLocaleString()} chars).`);
+        } else {
+          pushNotice("error", "Clipboard tool not available (tried pbcopy / wl-copy / xclip / clip).");
+        }
+        return;
+      }
+
       if (modal.kind === "model") {
         const target = modal.targetAcpProvider || (isAcpProvider(provider) ? provider : "antigravity");
         try {
@@ -457,6 +639,7 @@ export function App({
           const updated = client.getCurrentModel();
           const name = updated.name || value;
           setDisplayModel(name);
+          setEffort(client.getCurrentEffort());
           pushNotice("success", `${getProviderDisplayName(target)} model switched to ${name} (${value})`);
         } catch (err: any) {
           pushNotice("error", `Failed to switch model: ${err.message}`);
@@ -472,9 +655,11 @@ export function App({
           setDisplayModel(settingsRef.current.model || "gpt-4o");
           setAccountEmail(undefined);
           setAccountTier(undefined);
+          setEffort(undefined);
         } else {
           setAccountEmail(undefined);
           setAccountTier(undefined);
+          setEffort(undefined);
           setDisplayModel(
             nextProvider === "codex"
               ? settingsRef.current.codex?.model || "codex (acp)"
@@ -543,7 +728,18 @@ export function App({
         pushNotice("success", `Resumed session ${value} (${loaded.length} messages)`);
       }
     },
-    [activeModal, getOrCreateAcpClient, provider, pushNotice, syncAcpInfo]
+    [
+      activeModal,
+      enqueuePrompt,
+      getOrCreateAcpClient,
+      isBooting,
+      isStreaming,
+      provider,
+      pushNotice,
+      syncAcpInfo,
+      toggleDetails,
+      toggleMode,
+    ]
   );
 
   const handleSubmit = useCallback(
@@ -659,14 +855,163 @@ export function App({
           pushNotice("success", "Cleared all tagged files.");
         } else {
           const tagged = getTaggedFiles().map((f) => path.relative(process.cwd(), f));
-          const estTokens = estimateTokenCount(history);
+          const gitModified = getGitModifiedFiles();
+          setContextTaggedFiles(tagged);
+          setContextGitModified(gitModified);
+          setContextModalOpen(true);
+        }
+        return;
+      }
+
+      if (trimmed === "/effort" || trimmed.startsWith("/effort ")) {
+        if (!isAcpProvider(provider)) {
+          pushNotice("warn", "/effort is available for Antigravity and Codex ACP providers.");
+          return;
+        }
+        const arg = trimmed.replace(/^\/effort\s*/, "").trim();
+        try {
+          const client = await getOrCreateAcpClient(provider);
+          await client.ensureSession(mode);
+          const effortCfg = client.getEffortConfig();
+          if (!effortCfg) {
+            pushNotice("warn", `${getProviderDisplayName(provider)} did not advertise a thinking/reasoning effort option.`);
+            return;
+          }
+          if (arg) {
+            await client.setConfigOption(effortCfg.id, arg);
+            setEffort(client.getCurrentEffort() || arg);
+            pushNotice("success", `${getProviderDisplayName(provider)} effort set to ${arg}`);
+            return;
+          }
+          setActiveModal({
+            kind: "effort",
+            title: `${getProviderDisplayName(provider)} ${effortCfg.name}`,
+            subtitle: `Current: ${effortCfg.currentValue}`,
+            searchable: false,
+            targetAcpProvider: provider,
+            configId: effortCfg.id,
+            options: effortCfg.options.map((opt) => ({
+              value: opt.value,
+              label: opt.name,
+              description: opt.description || opt.value,
+              isCurrent: opt.value === effortCfg.currentValue,
+            })),
+          });
+        } catch (err: any) {
+          pushNotice("error", `Failed to load effort options: ${err.message}`);
+        }
+        return;
+      }
+
+      if (trimmed === "/config") {
+        if (!isAcpProvider(provider)) {
+          pushNotice("warn", "/config is available for Antigravity and Codex ACP providers.");
+          return;
+        }
+        try {
+          const client = await getOrCreateAcpClient(provider);
+          await client.ensureSession(mode);
+          const cfgs = client.getConfigOptions();
+          if (cfgs.length === 0) {
+            pushNotice("info", `${getProviderDisplayName(provider)} has no configurable session options.`);
+            return;
+          }
+          setActiveModal({
+            kind: "config",
+            title: `${getProviderDisplayName(provider)} Session Config`,
+            subtitle: "Select an option to configure",
+            searchable: false,
+            targetAcpProvider: provider,
+            options: cfgs.map((c) => ({
+              value: c.id,
+              label: c.name,
+              description: `current: ${c.currentValue}`,
+            })),
+          });
+        } catch (err: any) {
+          pushNotice("error", `Failed to load ACP config: ${err.message}`);
+        }
+        return;
+      }
+
+      if (trimmed === "/copy" || trimmed.startsWith("/copy ")) {
+        const sub = trimmed.replace(/^\/copy\s*/, "").trim();
+        const lastAssistant = [...transcript]
+          .reverse()
+          .find((e) => e.kind === "assistant" && e.text.trim());
+        const lastText =
+          lastAssistant && lastAssistant.kind === "assistant"
+            ? lastAssistant.text
+            : [...history]
+                .reverse()
+                .find((m) => m?.role === "assistant" && typeof m?.content === "string")?.content;
+
+        if (!lastText || !lastText.trim()) {
+          pushNotice("warn", "No assistant response available to copy yet.");
+          return;
+        }
+
+        const blocks = extractCodeBlocks(lastText);
+        if (sub === "all" || blocks.length === 0) {
+          const ok = copyToClipboard(lastText);
+          pushNotice(
+            ok ? "success" : "error",
+            ok
+              ? `Copied last response to clipboard (${lastText.length.toLocaleString()} chars).`
+              : "Clipboard tool not available (tried pbcopy / wl-copy / xclip / clip)."
+          );
+          return;
+        }
+
+        const map = new Map<string, string>();
+        map.set("full", lastText);
+        const options: SelectOption[] = [
+          {
+            value: "full",
+            label: "Full last response",
+            description: `${lastText.length.toLocaleString()} chars`,
+          },
+        ];
+        blocks.forEach((b, idx) => {
+          const key = `block-${idx}`;
+          map.set(key, b.code);
+          options.push({
+            value: key,
+            label: `Code block #${idx + 1} (${b.lang})`,
+            description: b.preview,
+          });
+        });
+        copyCandidatesRef.current = map;
+        setActiveModal({
+          kind: "copy",
+          title: "Copy to Clipboard",
+          subtitle: "Choose full response or a code block",
+          searchable: false,
+          options,
+        });
+        return;
+      }
+
+      if (trimmed === "/diff" || trimmed.startsWith("/diff ")) {
+        const sub = trimmed.replace(/^\/diff\s*/, "").trim();
+        const { raw, source } = getGitDiffOutput(process.cwd(), sub === "staged");
+        if (!raw.trim()) {
+          const modified = getGitModifiedFiles();
           pushNotice(
             "info",
-            `Messages: ${history.length} · Est. Tokens: ${estTokens.toLocaleString()} · Tagged: ${
-              tagged.length > 0 ? tagged.join(", ") : "None"
-            }`
+            modified.length > 0
+              ? `No tracked diff output. Untracked/changed files: ${modified.join(", ")}`
+              : "Working tree is clean (no git diff)."
           );
+          return;
         }
+        const parsed = parseUnifiedDiff(raw);
+        pushEntry({
+          id: nextId("diff"),
+          kind: "diff",
+          title: source,
+          diff: parsed,
+        });
         return;
       }
 
@@ -979,15 +1324,20 @@ export function App({
       runPrompt,
       sessionId,
       syncAcpInfo,
+      transcript,
       version,
     ]
   );
 
+  handleSubmitRef.current = handleSubmit;
+
   useEffect(() => {
-    if (isBooting || queuedInput === null) return;
-    setQueuedInput(null);
-    void handleSubmit(queuedInput);
-  }, [isBooting, queuedInput, handleSubmit]);
+    if (isBooting || isStreaming || queuedPrompts.length === 0) return;
+    const [next, ...rest] = queuedPrompts;
+    if (!next) return;
+    setQueuedPrompts(rest);
+    void handleSubmit(next);
+  }, [isBooting, isStreaming, queuedPrompts, handleSubmit]);
 
   const activeColor = getProviderColor(provider);
   const activeHeader =
@@ -997,17 +1347,30 @@ export function App({
         ? "✦ Codex"
         : "✦ Kloudia";
 
+  const liveThoughtLines = useMemo(() => {
+    if (!liveThought.trim()) return [];
+    return liveThought
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+  }, [liveThought]);
+
+  const lastThoughtLine = (liveThoughtLines[liveThoughtLines.length - 1] || "").slice(0, 100);
+
   return (
     <Box flexDirection="column" width={safeWidth}>
       <Static key={resizeKey} items={transcript}>
-        {(entry) => <MessageView key={entry.id} entry={entry} />}
+        {(entry) => (
+          <MessageView key={entry.id} entry={entry} expandedDetails={expandedDetails} />
+        )}
       </Static>
 
       {isBooting && (
         <Box gap={1} paddingX={1} marginBottom={1}>
           <Spinner color={activeColor} />
           <Text dimColor>
-            Connecting to {isAcpProvider(provider) ? `${getProviderDisplayName(provider)} ACP` : "Kloudia"}...{queuedInput ? " Input queued (Esc to cancel)." : ""}
+            Connecting to {isAcpProvider(provider) ? `${getProviderDisplayName(provider)} ACP` : "Kloudia"}...
           </Text>
         </Box>
       )}
@@ -1017,7 +1380,7 @@ export function App({
           {liveTools.length > 0 && (
             <Box flexDirection="column" marginBottom={liveText ? 1 : 0}>
               {liveTools.map((tool) => (
-                <ToolItemRow key={tool.id} tool={tool} />
+                <ToolItemRow key={tool.id} tool={tool} expanded={expandedDetails} />
               ))}
             </Box>
           )}
@@ -1029,17 +1392,59 @@ export function App({
                   {activeHeader}
                 </Text>
                 <Spinner color={activeColor} />
+                {streamStartedAt && <ElapsedTimer startedAt={streamStartedAt} />}
+                {liveTools.length > 0 && (
+                  <Text dimColor>
+                    · {liveTools.length} {liveTools.length === 1 ? "tool" : "tools"}
+                  </Text>
+                )}
               </Box>
               <Text>{liveText}</Text>
             </Box>
           ) : (
-            <Box gap={1} paddingX={1}>
-              <Spinner color={activeColor} />
-              <Text dimColor>
-                {liveStatus || liveThought || "Thinking..."}
-              </Text>
+            <Box flexDirection="column" paddingX={1}>
+              <Box gap={1}>
+                <Spinner color={activeColor} />
+                <Text dimColor wrap="truncate-end">
+                  {liveStatus || lastThoughtLine || "Thinking..."}
+                </Text>
+                {streamStartedAt && <ElapsedTimer startedAt={streamStartedAt} />}
+                {liveTools.length > 0 && (
+                  <Text dimColor>
+                    · {liveTools.length} {liveTools.length === 1 ? "tool" : "tools"}
+                  </Text>
+                )}
+              </Box>
+              {expandedDetails && liveThoughtLines.length > 1 && (
+                <Box flexDirection="column" marginLeft={2}>
+                  {liveThoughtLines.slice(-8).map((line, idx) => (
+                    <Box key={idx} gap={1}>
+                      <Text dimColor>│</Text>
+                      <Text dimColor italic wrap="truncate-end">
+                        {line}
+                      </Text>
+                    </Box>
+                  ))}
+                </Box>
+              )}
             </Box>
           )}
+        </Box>
+      )}
+
+      {queuedPrompts.length > 0 && !pendingPermission && !contextModalOpen && !activeModal && (
+        <Box flexDirection="column" paddingX={1} marginBottom={0}>
+          {queuedPrompts.map((q, idx) => (
+            <Box key={idx} gap={1}>
+              <Text color="yellow" bold>
+                ↳ Queued{queuedPrompts.length > 1 ? ` #${idx + 1}` : ""}:
+              </Text>
+              <Text dimColor wrap="truncate-end">
+                {q.replace(/\n/g, " ")}
+              </Text>
+              {idx === 0 && <Text dimColor>(Esc to clear)</Text>}
+            </Box>
+          ))}
         </Box>
       )}
 
@@ -1051,6 +1456,40 @@ export function App({
             setPendingPermission(null);
             resolver(optionId);
           }}
+        />
+      ) : contextModalOpen ? (
+        <ContextModal
+          messageCount={history.length}
+          estimatedTokens={estimateTokenCount(history)}
+          maxTokens={settingsRef.current.maxContextTokens || 20000}
+          taggedFiles={contextTaggedFiles}
+          gitModifiedFiles={contextGitModified}
+          onToggleTag={(relPath) => {
+            const isTagged = contextTaggedFiles.includes(relPath);
+            if (isTagged) {
+              removeTaggedFile(relPath);
+            } else {
+              addTaggedFile(relPath);
+            }
+            const updated = getTaggedFiles().map((f) => path.relative(process.cwd(), f));
+            setContextTaggedFiles(updated);
+            setTaggedCount(updated.length);
+          }}
+          onUntag={(relPath) => {
+            removeTaggedFile(relPath);
+            const updated = getTaggedFiles().map((f) => path.relative(process.cwd(), f));
+            setContextTaggedFiles(updated);
+            setTaggedCount(updated.length);
+          }}
+          onClearTags={() => {
+            clearTaggedFiles();
+            setContextTaggedFiles([]);
+            setTaggedCount(0);
+          }}
+          onCompact={() => {
+            void handleSubmitRef.current("/compact");
+          }}
+          onClose={() => setContextModalOpen(false)}
         />
       ) : activeModal ? (
         <SelectModal
@@ -1066,9 +1505,17 @@ export function App({
           commands={commands}
           projectFiles={projectFiles}
           history={promptHistory}
-          disabled={isStreaming || queuedInput !== null}
-          onSubmit={isBooting ? setQueuedInput : handleSubmit}
+          isStreaming={isStreaming}
+          placeholder={
+            isBooting ? "Type a prompt to queue while connecting..." : undefined
+          }
+          onSubmit={isBooting || isStreaming ? enqueuePrompt : handleSubmit}
           onExit={handleExit}
+          onToggleMode={toggleMode}
+          onOpenPalette={openCommandPalette}
+          onToggleDetails={toggleDetails}
+          onEscape={handleEscape}
+          onCancelStream={handleCancelStream}
         />
       )}
 
@@ -1076,10 +1523,13 @@ export function App({
         mode={mode}
         provider={provider}
         model={displayModel}
+        effort={effort}
         accountEmail={accountEmail}
         accountTier={accountTier}
         taggedCount={taggedCount}
         isStreaming={isStreaming}
+        queuedCount={queuedPrompts.length}
+        expandedDetails={expandedDetails}
       />
     </Box>
   );

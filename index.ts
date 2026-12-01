@@ -114,7 +114,7 @@ async function main() {
 
   // Interactive Claude Code-style Ink TUI
   await startInkTui({
-    version: pkg.version || "1.15.0",
+    version: pkg.version || "1.16.0",
     initialSessionId: sessionId,
     initialHistory: history,
     initialSettings: settings,

@@ -1,3 +1,5 @@
+import type { DiffSummary } from "./diff";
+
 export interface PermissionOption {
   optionId: string;
   name: string;
@@ -7,6 +9,8 @@ export interface PermissionOption {
 export interface PermissionRequestPayload {
   title: string;
   detail?: string;
+  command?: string;
+  diff?: DiffSummary;
   options: PermissionOption[];
 }
 
@@ -18,7 +22,8 @@ export interface AgentUiCallbacks {
     toolCallId: string,
     status: "running" | "completed" | "failed",
     title?: string,
-    detail?: string
+    detail?: string,
+    output?: string
   ) => void;
   onPermissionRequest?: (req: PermissionRequestPayload) => Promise<string>;
   onStatus?: (message: string) => void;
@@ -28,6 +33,7 @@ export interface ToolRunItem {
   id: string;
   title: string;
   detail?: string;
+  output?: string;
   status: "running" | "completed" | "failed";
   startedAt: number;
   endedAt?: number;
@@ -65,4 +71,10 @@ export type TranscriptEntry =
       kind: "notice";
       tone: "info" | "success" | "warn" | "error";
       text: string;
+    }
+  | {
+      id: string;
+      kind: "diff";
+      title: string;
+      diff: DiffSummary;
     };

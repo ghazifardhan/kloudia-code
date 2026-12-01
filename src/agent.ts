@@ -218,7 +218,7 @@ export async function runAgentLoop(
       if (!silentConsole) {
         stopToolProgress(toolName, rawArgs, succeeded);
       } else {
-        callbacks?.onToolUpdate?.(toolCallId, succeeded ? "completed" : "failed", toolName, rawArgs);
+        callbacks?.onToolUpdate?.(toolCallId, succeeded ? "completed" : "failed", toolName, rawArgs, result);
       }
 
       messages.push({

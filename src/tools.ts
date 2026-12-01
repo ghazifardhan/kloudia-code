@@ -4,6 +4,7 @@ import { execSync, spawn, spawnSync } from "child_process";
 import { createInterface } from "node:readline";
 import { startToolProgress, stopToolProgress } from "./ui";
 import { loadSkillContent } from "./skills";
+import { buildSimpleDiff, type DiffSummary } from "./tui/diff";
 import type { PermissionRequestPayload } from "./tui/types";
 
 let alwaysAllowMap: Set<string> = new Set();
@@ -19,7 +20,10 @@ export function resetPermissions(): void {
   alwaysAllowMap.clear();
 }
 
-async function askPermission(action: string): Promise<boolean> {
+async function askPermission(
+  action: string,
+  extra?: { diff?: DiffSummary; command?: string }
+): Promise<boolean> {
   const isAcpMode = process.argv[2] === "acp" || process.argv[2] === "--acp";
   if (isAcpMode) return true; // In ACP mode inside Zed, auto-allow or let ACP client handle permissions
 
@@ -29,6 +33,8 @@ async function askPermission(action: string): Promise<boolean> {
   if (customPermissionHandler) {
     const decision = await customPermissionHandler({
       title: action,
+      diff: extra?.diff,
+      command: extra?.command,
       options: [
         { optionId: "yes", name: "Yes, allow once", kind: "allow_once" },
         { optionId: "always", name: "Always allow for this session", kind: "allow_always" },
@@ -238,12 +244,18 @@ export async function executeTool(name: string, args: Record<string, any>, runSu
         }
       }
       case "write_file": {
-        if (!(await askPermission(`write_file ${args.path}`))) return "Permission denied by user.";
+        let existing = "";
+        try {
+          existing = await readFile(args.path, "utf-8");
+        } catch {}
+        const diff = buildSimpleDiff(existing, String(args.content ?? ""), args.path);
+        if (!(await askPermission(`write_file ${args.path}`, { diff }))) return "Permission denied by user.";
         await writeFile(args.path, args.content, "utf-8");
         return `Successfully wrote to ${args.path}`;
       }
       case "edit_file": {
-        if (!(await askPermission(`edit_file ${args.path}`))) return "Permission denied by user.";
+        const diff = buildSimpleDiff(String(args.oldString ?? ""), String(args.newString ?? ""), args.path);
+        if (!(await askPermission(`edit_file ${args.path}`, { diff }))) return "Permission denied by user.";
         const text = await readFile(args.path, "utf-8");
         if (!text.includes(args.oldString)) return "Error: oldString not found";
         const updated = text.replace(args.oldString, args.newString);
@@ -260,7 +272,9 @@ export async function executeTool(name: string, args: Record<string, any>, runSu
         return `Changed directory to ${process.cwd()}`;
       }
       case "bash": {
-        if (!(await askPermission(`bash: ${args.command}`))) return "Permission denied by user.";
+        if (!(await askPermission(`bash: ${args.command}`, { command: String(args.command ?? "") }))) {
+          return "Permission denied by user.";
+        }
         const proc = spawnSync("sh", ["-c", args.command], {
           encoding: "utf-8",
           timeout: 60000,

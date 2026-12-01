@@ -12,9 +12,15 @@ export interface ComposerProps {
   projectFiles: string[];
   history: string[];
   disabled?: boolean;
+  isStreaming?: boolean;
   placeholder?: string;
   onSubmit: (value: string) => void;
   onExit: () => void;
+  onToggleMode?: () => void;
+  onOpenPalette?: () => void;
+  onToggleDetails?: () => void;
+  onEscape?: () => void;
+  onCancelStream?: () => void;
 }
 
 interface AutocompleteItem {
@@ -29,9 +35,15 @@ export function Composer({
   projectFiles,
   history,
   disabled = false,
-  placeholder = "Ask anything, / for commands, @ to tag files...",
+  isStreaming = false,
+  placeholder,
   onSubmit,
   onExit,
+  onToggleMode,
+  onOpenPalette,
+  onToggleDetails,
+  onEscape,
+  onCancelStream,
 }: ComposerProps) {
   const [lines, setLines] = useState<string[]>([""]);
   const [cursorLine, setCursorLine] = useState(0);
@@ -119,9 +131,29 @@ export function Composer({
           setCursorCol(0);
           setHistoryIdx(-1);
           setSuggestionIdx(0);
+        } else if (isStreaming && onCancelStream) {
+          onCancelStream();
         } else {
           onExit();
         }
+        return;
+      }
+
+      // Global TUI shortcuts
+      if (key.tab && key.shift) {
+        onToggleMode?.();
+        return;
+      }
+      if (key.ctrl && input === "p") {
+        onOpenPalette?.();
+        return;
+      }
+      if (key.ctrl && input === "o") {
+        onToggleDetails?.();
+        return;
+      }
+      if (key.escape) {
+        onEscape?.();
         return;
       }
 
@@ -261,6 +293,11 @@ export function Composer({
         return;
       }
       if (key.ctrl && input === "k") {
+        const hasText = lines.some((l) => l.length > 0);
+        if (!hasText && onOpenPalette) {
+          onOpenPalette();
+          return;
+        }
         const nextLines = [...lines];
         nextLines[cursorLine] = currentLine.slice(0, cursorCol);
         setLines(nextLines);
@@ -349,22 +386,28 @@ export function Composer({
   );
 
   const isEmpty = lines.length === 1 && lines[0] === "";
+  const effectivePlaceholder =
+    placeholder ||
+    (isStreaming
+      ? "Type a follow-up prompt to queue while working..."
+      : "Ask anything, / for commands, @ to tag files...");
+  const borderColor = disabled ? "gray" : isStreaming ? "cyan" : "magenta";
 
   return (
     <Box flexDirection="column">
       <Box
         flexDirection="column"
         borderStyle="round"
-        borderColor={disabled ? "gray" : "magenta"}
+        borderColor={borderColor}
         paddingX={1}
       >
         {isEmpty ? (
           <Box>
-            <Text bold color={disabled ? "gray" : "magenta"}>
+            <Text bold color={borderColor}>
               ❯{" "}
             </Text>
             {!disabled && <Text inverse> </Text>}
-            <Text dimColor>{disabled ? "Working..." : placeholder}</Text>
+            <Text dimColor>{disabled ? "Working..." : effectivePlaceholder}</Text>
           </Box>
         ) : (
           lines.map((line, idx) => {

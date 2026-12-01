@@ -93,7 +93,7 @@ export function Banner({
 
       <Box marginTop={0}>
         <Text dimColor wrap="truncate-end">
-          / commands · @ tag files · /model switch model · Ctrl+J newline · Ctrl+C cancel
+          / commands · @ files · Shift+Tab mode · Ctrl+P palette · Ctrl+O details · Ctrl+J newline
         </Text>
       </Box>
     </Box>
