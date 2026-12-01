@@ -24,6 +24,7 @@ import { PermissionPrompt } from "./components/PermissionPrompt";
 import { SelectModal, type SelectOption } from "./components/SelectModal";
 import { Spinner } from "./components/Spinner";
 import { ElapsedTimer } from "./components/ElapsedTimer";
+import { ThinkingShimmer } from "./components/ThinkingShimmer";
 import { StatusBar } from "./components/StatusBar";
 import {
   copyToClipboard,
@@ -1368,10 +1369,11 @@ export function App({
 
       {isBooting && (
         <Box gap={1} paddingX={1} marginBottom={1}>
-          <Spinner color={activeColor} />
-          <Text dimColor>
-            Connecting to {isAcpProvider(provider) ? `${getProviderDisplayName(provider)} ACP` : "Kloudia"}...
-          </Text>
+          <ThinkingShimmer
+            color={activeColor}
+            text={`Connecting to ${isAcpProvider(provider) ? `${getProviderDisplayName(provider)} ACP` : "Kloudia"}…`}
+            maxWidth={Math.max(24, safeWidth - 10)}
+          />
         </Box>
       )}
 
@@ -1404,16 +1406,19 @@ export function App({
           ) : (
             <Box flexDirection="column" paddingX={1}>
               <Box gap={1}>
-                <Spinner color={activeColor} />
-                <Text dimColor wrap="truncate-end">
-                  {liveStatus || lastThoughtLine || "Thinking..."}
-                </Text>
+                <ThinkingShimmer
+                  color={activeColor}
+                  text={liveStatus || lastThoughtLine || undefined}
+                  hasRunningTools={liveTools.some((t) => t.status === "running")}
+                  maxWidth={Math.max(24, safeWidth - 28)}
+                />
                 {streamStartedAt && <ElapsedTimer startedAt={streamStartedAt} />}
                 {liveTools.length > 0 && (
                   <Text dimColor>
                     · {liveTools.length} {liveTools.length === 1 ? "tool" : "tools"}
                   </Text>
                 )}
+                <Text dimColor>(Esc cancel)</Text>
               </Box>
               {expandedDetails && liveThoughtLines.length > 1 && (
                 <Box flexDirection="column" marginLeft={2}>

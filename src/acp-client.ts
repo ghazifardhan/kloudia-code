@@ -378,7 +378,7 @@ export class AcpAgentClient {
       protocolVersion: PROTOCOL_VERSION,
       clientInfo: {
         name: "kloudia-code",
-        version: pkg.version || "1.16.0",
+        version: pkg.version || "1.16.1",
       },
       clientCapabilities: {},
     });
