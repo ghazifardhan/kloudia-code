@@ -1,6 +1,9 @@
 import os from "os";
-import { execSync } from "child_process";
+import { execFile } from "child_process";
+import { promisify } from "util";
 import { loadProjectMemory } from "./memory";
+
+const execFileAsync = promisify(execFile);
 import { buildAvailableSkillsPrompt } from "./skills";
 import { Settings } from "./settings";
 import { buildTaggedFilesContext } from "./context";
@@ -16,8 +19,11 @@ export async function buildSystemPrompt(settings: Settings, mode: "build" | "pla
 
   let isGit = "no";
   try {
-    const res = execSync("git rev-parse --is-inside-work-tree 2>/dev/null", { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-    if (res === "true") isGit = "yes";
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
+      encoding: "utf-8",
+      timeout: 3000,
+    });
+    if (stdout.trim() === "true") isGit = "yes";
   } catch {}
 
   const envContext = `

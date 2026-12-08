@@ -1,3 +1,4 @@
+import type { AcpUsageReport } from "../acp-client";
 import type { DiffSummary } from "./diff";
 
 export interface PermissionOption {
@@ -77,4 +78,14 @@ export type TranscriptEntry =
       kind: "diff";
       title: string;
       diff: DiffSummary;
+    }
+  | {
+      id: string;
+      kind: "usage";
+      report?: AcpUsageReport;
+      openaiUsage?: {
+        model: string;
+        usedTokens: number;
+        maxTokens: number;
+      };
     };

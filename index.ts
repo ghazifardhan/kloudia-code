@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import pc from "picocolors";
 import { runCliTurn } from "./src/turn";
-import { createSessionId, getSessionWorkspace, loadSession, listSessions } from "./src/session";
+import { createSessionId, getSessionWorkspace, listSessions, loadSessionRecord } from "./src/session";
+import { setTaggedFiles } from "./src/context";
 import { loadSettings, type ProviderType } from "./src/settings";
 import { runCodeReview } from "./src/review";
 import { startAcpServer } from "./src/acp";
-import { AcpAgentClient, type AcpProviderId } from "./src/acp-client";
+import { AcpAgentClient, formatAcpUsageReport, type AcpProviderId } from "./src/acp-client";
 import { setupZedIntegration } from "./src/zed";
-import { startInkTui } from "./src/tui/start";
+import { startInkTui, restoreTerminalState } from "./src/tui/start";
 import pkg from "./package.json";
 
 async function main() {
@@ -44,6 +45,28 @@ async function main() {
       await acpClient.login(methodArg);
     } catch (err: any) {
       console.error(pc.red(`Login failed: ${err.message}`));
+      process.exit(1);
+    } finally {
+      await acpClient.close();
+    }
+    process.exit(0);
+  }
+
+  if (args[0] === "usage") {
+    const settings = await loadSettings();
+    const argProvider = args[1]?.toLowerCase();
+    const targetProvider: AcpProviderId =
+      argProvider === "codex" || argProvider === "antigravity"
+        ? argProvider
+        : settings.provider === "codex"
+          ? "codex"
+          : "antigravity";
+    const acpClient = new AcpAgentClient(targetProvider);
+    try {
+      const report = await acpClient.getUsageReport();
+      console.log(`\n${formatAcpUsageReport(report)}\n`);
+    } catch (err: any) {
+      console.error(pc.red(`Usage check failed: ${err.message}`));
       process.exit(1);
     } finally {
       await acpClient.close();
@@ -91,7 +114,11 @@ async function main() {
     sessionId = existingSessions.find((session) => session.workspace === workspace)?.id ?? sessionId;
   }
 
-  const history = await loadSession(sessionId);
+  const sessionRecord = await loadSessionRecord(sessionId);
+  const history = sessionRecord?.messages || [];
+  if (sessionRecord?.taggedFiles && sessionRecord.taggedFiles.length > 0) {
+    setTaggedFiles(sessionRecord.taggedFiles);
+  }
   const settings = await loadSettings();
   const activeProvider: ProviderType = cliProvider || settings.provider || "openai";
 
@@ -114,9 +141,10 @@ async function main() {
 
   // Interactive Claude Code-style Ink TUI
   await startInkTui({
-    version: pkg.version || "1.16.1",
+    version: pkg.version || "1.17.0",
     initialSessionId: sessionId,
     initialHistory: history,
+    initialMode: sessionRecord?.mode,
     initialSettings: settings,
     cliProvider,
     cliModel,
@@ -124,4 +152,8 @@ async function main() {
   process.exit(0);
 }
 
-main();
+main().catch((err) => {
+  restoreTerminalState();
+  console.error(pc.red(`Fatal error: ${err?.message || err}`));
+  process.exit(1);
+});

@@ -11,9 +11,11 @@ import {
   getTaggedFiles,
   listProjectFiles,
   removeTaggedFile,
+  setTaggedFiles,
+  tryAddTaggedFile,
 } from "../context";
 import { runCodeReview } from "../review";
-import { createSessionId, listSessions, loadSession, saveSession } from "../session";
+import { createSessionId, listSessions, loadSession, loadSessionRecord, saveSession } from "../session";
 import { loadSettings, saveSettings, type ProviderType, type Settings } from "../settings";
 import { discoverSkills, loadSkillContent, type SkillMeta } from "../skills";
 import { resetPermissions, setToolPermissionHandler } from "../tools";
@@ -44,6 +46,7 @@ export interface AppProps {
   version: string;
   initialSessionId: string;
   initialHistory: any[];
+  initialMode?: "build" | "plan";
   initialSettings: Settings;
   cliProvider?: ProviderType;
   cliModel?: string;
@@ -100,6 +103,7 @@ export function App({
   version,
   initialSessionId,
   initialHistory,
+  initialMode,
   initialSettings,
   cliProvider,
   cliModel,
@@ -131,7 +135,7 @@ export function App({
   const settingsRef = useRef<Settings>(initialSettings);
 
   const [provider, setProvider] = useState<ProviderType>(initialProvider);
-  const [mode, setMode] = useState<"build" | "plan">("build");
+  const [mode, setMode] = useState<"build" | "plan">(initialMode || "build");
   const [sessionId, setSessionId] = useState(initialSessionId);
   const [history, setHistory] = useState<any[]>(initialHistory);
   const [promptHistory, setPromptHistory] = useState<string[]>(() =>
@@ -191,6 +195,8 @@ export function App({
 
   const [pendingPermission, setPendingPermission] =
     useState<PendingPermissionState | null>(null);
+  const pendingPermissionRef = useRef<PendingPermissionState | null>(null);
+  const permissionQueueRef = useRef<PendingPermissionState[]>([]);
   const [activeModal, setActiveModal] = useState<ActiveModalState | null>(null);
 
   const pushEntry = useCallback((entry: TranscriptEntry) => {
@@ -204,11 +210,45 @@ export function App({
     [pushEntry]
   );
 
+  const denyOptionFor = (req: PermissionRequestPayload): string => {
+    const reject =
+      req.options.find((o) => o.kind === "reject_once" || o.kind === "reject_always") ||
+      req.options[req.options.length - 1];
+    return reject?.optionId || "no";
+  };
+
+  const resolveActivePermission = useCallback((optionId: string) => {
+    const current = pendingPermissionRef.current;
+    const next = permissionQueueRef.current.shift() ?? null;
+    pendingPermissionRef.current = next;
+    setPendingPermission(next);
+    current?.resolve(optionId);
+  }, []);
+
+  const clearAllPendingPermissions = useCallback(() => {
+    const current = pendingPermissionRef.current;
+    const queued = permissionQueueRef.current.splice(0);
+    pendingPermissionRef.current = null;
+    setPendingPermission(null);
+    if (current) {
+      current.resolve(denyOptionFor(current.request));
+    }
+    for (const item of queued) {
+      item.resolve(denyOptionFor(item.request));
+    }
+  }, []);
+
   // Register unified Ink permission handler for both ACP and local OpenAI tools
   useEffect(() => {
     const handler = (req: PermissionRequestPayload): Promise<string> => {
       return new Promise((resolve) => {
-        setPendingPermission({ request: req, resolve });
+        const entry: PendingPermissionState = { request: req, resolve };
+        if (!pendingPermissionRef.current) {
+          pendingPermissionRef.current = entry;
+          setPendingPermission(entry);
+        } else {
+          permissionQueueRef.current.push(entry);
+        }
       });
     };
 
@@ -220,13 +260,15 @@ export function App({
       permissionHandlerRef.current = null;
       acpClientRef.current?.setPermissionHandler(null);
       setToolPermissionHandler(null);
+      clearAllPendingPermissions();
       acpClientRef.current?.close().catch(() => {});
     };
-  }, []);
+  }, [clearAllPendingPermissions]);
 
   // Initial load: skills, project files, and ACP handshake (Antigravity or Codex)
   useEffect(() => {
     let cancelled = false;
+    const bootController = new AbortController();
 
     void discoverSkills().then(items => { if (!cancelled) setSkills(items); }).catch(() => {});
     void listProjectFiles().then(files => { if (!cancelled) setProjectFiles(files); }).catch(() => {});
@@ -240,7 +282,7 @@ export function App({
       if (isAcpProvider(provider)) {
         try {
           const client = await getOrCreateAcpClient(provider);
-          await client.ensureSession("build");
+          await client.ensureSession("build", bootController.signal);
           if (cliModel) {
             try {
               await client.setModel(cliModel, false);
@@ -294,6 +336,7 @@ export function App({
     boot();
     return () => {
       cancelled = true;
+      bootController.abort();
     };
   }, []);
 
@@ -323,8 +366,15 @@ export function App({
 
   const handleCancelStream = useCallback(() => {
     setQueuedPrompts([]);
-    abortControllerRef.current?.abort();
-  }, []);
+    clearAllPendingPermissions();
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    } else {
+      setIsStreaming(false);
+      setStreamStartedAt(null);
+      setLiveStatus("");
+    }
+  }, [clearAllPendingPermissions]);
 
   const handleEscape = useCallback(() => {
     if (queuedPrompts.length > 0) {
@@ -349,6 +399,7 @@ export function App({
       { value: "/config", description: "Configure ACP session options (effort, fast-mode, mode)" },
       { value: "/provider", description: "Switch provider (antigravity | codex | openai)" },
       { value: "/login", description: "Authenticate with Antigravity or Codex via ACP" },
+      { value: "/usage", description: "Check ACP account quota & session token usage" },
       { value: "/plan", description: "Switch to Read-Only PLAN mode (Shift+Tab)" },
       { value: "/build", description: "Switch to full BUILD mode (Shift+Tab)" },
       { value: "/context", description: "Interactive context manager & token meter" },
@@ -398,14 +449,22 @@ export function App({
   }, [commands, expandedDetails, mode]);
 
   const handleExit = useCallback(async () => {
-    await acpClientRef.current?.close().catch(() => {});
+    clearAllPendingPermissions();
+    abortControllerRef.current?.abort();
+    const closePromise = acpClientRef.current?.close().catch(() => {});
+    if (closePromise) {
+      await Promise.race([
+        closePromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 500)),
+      ]);
+    }
     exit();
-  }, [exit]);
+  }, [clearAllPendingPermissions, exit]);
 
   const syncAcpInfo = useCallback(
-    async (target: AcpProviderId) => {
+    async (target: AcpProviderId, signal?: AbortSignal) => {
       const client = await getOrCreateAcpClient(target);
-      await client.ensureSession(mode);
+      await client.ensureSession(mode, signal);
       const acc = await client.getAccountInfo();
       const mod = client.getCurrentModel();
       setAccountEmail(acc.email);
@@ -435,20 +494,46 @@ export function App({
       let accText = "";
       let accTools: ToolRunItem[] = [];
       let accThought = "";
+      let flushTimer: NodeJS.Timeout | undefined;
+      let dirtyText = false;
+      let dirtyThought = false;
+
+      const flushLiveText = () => {
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = undefined;
+        }
+        if (dirtyText) {
+          dirtyText = false;
+          setLiveText(accText);
+        }
+        if (dirtyThought) {
+          dirtyThought = false;
+          setLiveThought(accThought);
+        }
+      };
+
+      const scheduleLiveFlush = () => {
+        if (flushTimer) return;
+        flushTimer = setTimeout(flushLiveText, 32);
+      };
 
       const callbacks: AgentUiCallbacks = {
         onChunk: (delta) => {
           accText += delta;
-          setLiveText(accText);
+          dirtyText = true;
+          scheduleLiveFlush();
         },
         onThought: (delta) => {
           accThought += delta;
-          setLiveThought(accThought);
+          dirtyThought = true;
+          scheduleLiveFlush();
         },
         onStatus: (msg) => {
           setLiveStatus(msg);
         },
         onToolStart: (toolCallId, title, detail) => {
+          flushLiveText();
           const item: ToolRunItem = {
             id: toolCallId,
             title,
@@ -460,6 +545,7 @@ export function App({
           setLiveTools(accTools);
         },
         onToolUpdate: (toolCallId, status, title, detail, output) => {
+          flushLiveText();
           const idx = accTools.findIndex((t) => t.id === toolCallId);
           if (idx >= 0) {
             const existing = accTools[idx]!;
@@ -498,6 +584,7 @@ export function App({
         const { response, updatedHistory } = await runCliTurn({
           prompt: promptText, history, sessionId, client, mode, signal: controller.signal, callbacks,
         });
+        flushLiveText();
         setHistory(updatedHistory);
         pushEntry({
           id: nextId("assistant"), kind: "assistant", provider,
@@ -506,6 +593,7 @@ export function App({
           thoughtPreview: accThought.trim() || undefined,
         });
       } catch (err: any) {
+        flushLiveText();
         if (controller.signal.aborted || err?.message?.includes("cancelled")) {
           setQueuedPrompts([]);
           if (accText.trim() || accTools.length > 0) {
@@ -526,6 +614,8 @@ export function App({
         const reloaded = await loadSession(sessionId);
         setHistory(reloaded);
       } finally {
+        if (flushTimer) clearTimeout(flushTimer);
+        clearAllPendingPermissions();
         abortControllerRef.current = null;
         setIsStreaming(false);
         setStreamStartedAt(null);
@@ -535,7 +625,7 @@ export function App({
         setLiveTools([]);
       }
     },
-    [displayModel, getOrCreateAcpClient, history, mode, provider, pushEntry, pushNotice, sessionId]
+    [clearAllPendingPermissions, displayModel, getOrCreateAcpClient, history, mode, provider, pushEntry, pushNotice, sessionId]
   );
 
   const handleModalSelect = useCallback(
@@ -670,10 +760,12 @@ export function App({
         setProvider(nextProvider);
         await saveSettings({ provider: nextProvider });
         if (isAcpProvider(nextProvider)) {
+          const controller = new AbortController();
+          abortControllerRef.current = controller;
           setIsStreaming(true);
           setLiveStatus(`Connecting to ${getProviderDisplayName(nextProvider)} ACP...`);
           try {
-            const { acc, mod } = await syncAcpInfo(nextProvider);
+            const { acc, mod } = await syncAcpInfo(nextProvider, controller.signal);
             const info = [acc.email, acc.tier, mod.name || mod.modelId]
               .filter(Boolean)
               .join(" · ");
@@ -684,6 +776,7 @@ export function App({
               `Switched to ${getProviderDisplayName(nextProvider)}, but not connected: ${err.message}`
             );
           } finally {
+            abortControllerRef.current = null;
             setIsStreaming(false);
             setLiveStatus("");
           }
@@ -695,11 +788,13 @@ export function App({
 
       if (modal.kind === "login") {
         const target = modal.targetAcpProvider || (isAcpProvider(provider) ? provider : "antigravity");
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
         setIsStreaming(true);
         setLiveStatus(`Authenticating with ${getProviderDisplayName(target)} (${value})...`);
         try {
           const client = await getOrCreateAcpClient(target);
-          const acc = await client.authenticateWithMethod(value);
+          const acc = await client.authenticateWithMethod(value, controller.signal);
           const mod = client.getCurrentModel();
           setProvider(target);
           setAccountEmail(acc.email);
@@ -715,6 +810,7 @@ export function App({
             `ACP login failed: ${err.message}. For browser OAuth, run 'kloudia login ${target}' from terminal.`
           );
         } finally {
+          abortControllerRef.current = null;
           setIsStreaming(false);
           setLiveStatus("");
         }
@@ -722,9 +818,15 @@ export function App({
       }
 
       if (modal.kind === "sessions") {
-        const loaded = await loadSession(value);
+        const record = await loadSessionRecord(value);
+        const loaded = record?.messages || [];
         setSessionId(value);
         setHistory(loaded);
+        if (record?.mode) setMode(record.mode);
+        if (Array.isArray(record?.taggedFiles)) {
+          setTaggedFiles(record.taggedFiles);
+          setTaggedCount(getTaggedFiles().length);
+        }
         acpClientRef.current?.resetSession();
         pushNotice("success", `Resumed session ${value} (${loaded.length} messages)`);
       }
@@ -748,14 +850,16 @@ export function App({
       const trimmed = rawInput.trim();
       if (!trimmed) return;
 
-      // Auto-tag @file mentions
+      // Auto-tag @file mentions only when they resolve to an existing regular non-binary file
       const atMentions = trimmed.match(/@([^\s]+)/g);
       if (atMentions) {
         const taggedNames: string[] = [];
         for (const m of atMentions) {
           const filePath = m.slice(1);
-          const resolved = addTaggedFile(filePath);
-          taggedNames.push(path.relative(process.cwd(), resolved));
+          const res = await tryAddTaggedFile(filePath);
+          if (res.ok && res.path) {
+            taggedNames.push(path.relative(process.cwd(), res.path));
+          }
         }
         setTaggedCount(getTaggedFiles().length);
         if (taggedNames.length > 0) {
@@ -826,9 +930,13 @@ export function App({
         if (!target) {
           pushNotice("warn", "Usage: /tag <filepath>");
         } else {
-          const added = addTaggedFile(target);
+          const res = await tryAddTaggedFile(target);
           setTaggedCount(getTaggedFiles().length);
-          pushNotice("success", `Tagged file: ${path.relative(process.cwd(), added)}`);
+          if (res.ok && res.path) {
+            pushNotice("success", `Tagged file: ${path.relative(process.cwd(), res.path)}`);
+          } else {
+            pushNotice("warn", `Cannot tag '${target}': ${res.reason || "invalid file"}`);
+          }
         }
         return;
       }
@@ -1017,26 +1125,37 @@ export function App({
       }
 
       if (trimmed === "/compact" || trimmed === "/compress") {
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
         setIsStreaming(true);
         setLiveStatus("Compressing context...");
         try {
           const freshSettings = await loadSettings();
-          const client = new OpenAI({
-            apiKey: freshSettings.apiKey || "dummy",
-            baseURL: freshSettings.baseUrl,
-            timeout: 60000,
-            maxRetries: 2,
-          });
+          const client = freshSettings.apiKey
+            ? new OpenAI({
+                apiKey: freshSettings.apiKey,
+                baseURL: freshSettings.baseUrl,
+                timeout: 60000,
+                maxRetries: 2,
+              })
+            : null;
           const comp = await compressContext(history, client, freshSettings.model || "gpt-4o", {
             force: true,
+            signal: controller.signal,
           });
           if (comp.isCompressed) {
             setHistory(comp.compressedHistory);
-            await saveSession(sessionId, comp.compressedHistory);
+            await saveSession(sessionId, comp.compressedHistory, undefined, undefined, {
+              mode,
+              taggedFiles: getTaggedFiles(),
+            });
             const pct = Math.round((1 - comp.tokenAfter / comp.tokenBefore) * 100);
+            const note = comp.usedFallback
+              ? ` (extractive fallback${comp.fallbackReason ? `: ${comp.fallbackReason}` : ""})`
+              : "";
             pushNotice(
               "success",
-              `Compressed context: ${comp.tokenBefore.toLocaleString()} -> ${comp.tokenAfter.toLocaleString()} tokens (${pct}% reduction)`
+              `Compressed context: ${comp.tokenBefore.toLocaleString()} -> ${comp.tokenAfter.toLocaleString()} tokens (${pct}% reduction)${note}`
             );
           } else {
             pushNotice(
@@ -1045,8 +1164,13 @@ export function App({
             );
           }
         } catch (err: any) {
-          pushNotice("error", `Failed to compress context: ${err.message}`);
+          if (controller.signal.aborted) {
+            pushNotice("warn", "Context compression cancelled.");
+          } else {
+            pushNotice("error", `Failed to compress context: ${err.message}`);
+          }
         } finally {
+          abortControllerRef.current = null;
           setIsStreaming(false);
           setLiveStatus("");
         }
@@ -1066,7 +1190,7 @@ export function App({
           options: sessions.map((s) => ({
             value: s.id,
             label: s.id,
-            description: `${s.messages?.length || 0} msgs · ${s.updatedAt}`,
+            description: `${s.messageCount ?? s.messages?.length ?? 0} msgs · ${s.updatedAt}`,
             isCurrent: s.id === sessionId,
           })),
         });
@@ -1095,10 +1219,12 @@ export function App({
           setProvider(arg);
           await saveSettings({ provider: arg });
           if (isAcpProvider(arg)) {
+            const controller = new AbortController();
+            abortControllerRef.current = controller;
             setIsStreaming(true);
             setLiveStatus(`Connecting to ${getProviderDisplayName(arg)} ACP...`);
             try {
-              const { acc, mod } = await syncAcpInfo(arg);
+              const { acc, mod } = await syncAcpInfo(arg, controller.signal);
               pushNotice(
                 "success",
                 `Switched to ${getProviderDisplayName(arg)} (${[acc.email, acc.tier, mod.name || mod.modelId]
@@ -1108,6 +1234,7 @@ export function App({
             } catch (err: any) {
               pushNotice("warn", `Switched to ${getProviderDisplayName(arg)}: ${err.message}`);
             } finally {
+              abortControllerRef.current = null;
               setIsStreaming(false);
               setLiveStatus("");
             }
@@ -1144,6 +1271,65 @@ export function App({
         return;
       }
 
+      if (trimmed === "/usage" || trimmed.startsWith("/usage ")) {
+        const arg = trimmed.replace(/^\/usage\s*/, "").trim().toLowerCase();
+        const explicitTarget: AcpProviderId | undefined =
+          arg === "antigravity" || arg === "codex" ? arg : undefined;
+        if (arg && !explicitTarget) {
+          pushNotice("warn", "Usage: /usage [antigravity | codex]");
+          return;
+        }
+
+        const targetProvider: AcpProviderId | null =
+          explicitTarget ?? (isAcpProvider(provider) ? provider : null);
+
+        if (!targetProvider) {
+          const usedTokens = estimateTokenCount(history);
+          const maxTokens = settingsRef.current.maxContextTokens || 20000;
+          pushEntry({
+            id: nextId("usage"),
+            kind: "usage",
+            openaiUsage: {
+              model: displayModel,
+              usedTokens,
+              maxTokens,
+            },
+          });
+          return;
+        }
+
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        setIsStreaming(true);
+        setLiveStatus(`Fetching ${getProviderDisplayName(targetProvider)} ACP usage...`);
+        const isCurrentClient = acpClientRef.current?.provider === targetProvider;
+        const client = isCurrentClient
+          ? acpClientRef.current!
+          : new AcpAgentClient(targetProvider);
+        try {
+          const report = await client.getUsageReport(controller.signal);
+          pushEntry({
+            id: nextId("usage"),
+            kind: "usage",
+            report,
+          });
+        } catch (err: any) {
+          if (controller.signal.aborted) {
+            pushNotice("warn", "Usage check cancelled.");
+          } else {
+            pushNotice("error", `Failed to check ACP usage: ${err.message}`);
+          }
+        } finally {
+          if (!isCurrentClient) {
+            await client.close().catch(() => {});
+          }
+          abortControllerRef.current = null;
+          setIsStreaming(false);
+          setLiveStatus("");
+        }
+        return;
+      }
+
       if (trimmed === "/login" || trimmed.startsWith("/login ")) {
         const parts = trimmed
           .replace(/^\/login\s*/, "")
@@ -1161,11 +1347,13 @@ export function App({
         }
 
         const label = getProviderDisplayName(targetProvider);
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
         setIsStreaming(true);
         setLiveStatus(`Connecting to ${label} ACP...`);
         try {
           const client = await getOrCreateAcpClient(targetProvider);
-          const init = await client.connect();
+          const init = await client.connect(controller.signal);
           const methods = init.authMethods || [];
           setIsStreaming(false);
           setLiveStatus("");
@@ -1174,7 +1362,7 @@ export function App({
             setIsStreaming(true);
             setLiveStatus(`Authenticating with ${label} (${methodArg})...`);
             try {
-              const acc = await client.authenticateWithMethod(methodArg);
+              const acc = await client.authenticateWithMethod(methodArg, controller.signal);
               const mod = client.getCurrentModel();
               setProvider(targetProvider);
               setAccountEmail(acc.email);
@@ -1187,6 +1375,7 @@ export function App({
                   .join(" · ")})`
               );
             } finally {
+              abortControllerRef.current = null;
               setIsStreaming(false);
               setLiveStatus("");
             }
@@ -1195,7 +1384,7 @@ export function App({
           if (methods.length === 0) {
             setProvider(targetProvider);
             await saveSettings({ provider: targetProvider });
-            await syncAcpInfo(targetProvider);
+            await syncAcpInfo(targetProvider, controller.signal);
             pushNotice("success", `${label} ACP ready (no extra auth required).`);
             return;
           }
@@ -1212,9 +1401,15 @@ export function App({
             })),
           });
         } catch (err: any) {
+          if (controller.signal.aborted) {
+            pushNotice("warn", `${label} ACP login cancelled.`);
+          } else {
+            pushNotice("error", `Failed to connect to ${label} ACP: ${err.message}`);
+          }
+        } finally {
+          abortControllerRef.current = null;
           setIsStreaming(false);
           setLiveStatus("");
-          pushNotice("error", `Failed to connect to ${label} ACP: ${err.message}`);
         }
         return;
       }
@@ -1274,10 +1469,15 @@ export function App({
 
       if (trimmed.startsWith("/review")) {
         const target = trimmed.replace(/^\/review\s*/, "").trim();
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
         setIsStreaming(true);
         setLiveStatus("Running AI code review...");
         try {
-          const report = await runCodeReview(target || undefined);
+          const report = await runCodeReview(target || undefined, {
+            signal: controller.signal,
+            silentConsole: true,
+          });
           pushEntry({
             id: nextId("assistant"),
             kind: "assistant",
@@ -1287,8 +1487,13 @@ export function App({
             tools: [],
           });
         } catch (err: any) {
-          pushNotice("error", `Code review failed: ${err.message}`);
+          if (controller.signal.aborted) {
+            pushNotice("warn", "Code review cancelled.");
+          } else {
+            pushNotice("error", `Code review failed: ${err.message}`);
+          }
         } finally {
+          abortControllerRef.current = null;
           setIsStreaming(false);
           setLiveStatus("");
         }
@@ -1456,11 +1661,7 @@ export function App({
       {pendingPermission ? (
         <PermissionPrompt
           request={pendingPermission.request}
-          onResolve={(optionId) => {
-            const resolver = pendingPermission.resolve;
-            setPendingPermission(null);
-            resolver(optionId);
-          }}
+          onResolve={resolveActivePermission}
         />
       ) : contextModalOpen ? (
         <ContextModal
@@ -1514,7 +1715,18 @@ export function App({
           placeholder={
             isBooting ? "Type a prompt to queue while connecting..." : undefined
           }
-          onSubmit={isBooting || isStreaming ? enqueuePrompt : handleSubmit}
+          onSubmit={(value) => {
+            const trimmed = value.trim();
+            if (trimmed === "/quit" || trimmed === "exit" || trimmed === "quit") {
+              void handleExit();
+              return;
+            }
+            if (isBooting || isStreaming) {
+              enqueuePrompt(value);
+            } else {
+              void handleSubmit(value);
+            }
+          }}
           onExit={handleExit}
           onToggleMode={toggleMode}
           onOpenPalette={openCommandPalette}

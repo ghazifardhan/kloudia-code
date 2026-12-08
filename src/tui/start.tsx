@@ -4,12 +4,24 @@ import { App, type AppProps } from "./App";
 
 const RESIZE_DEBOUNCE_MS = 120;
 
-export async function startInkTui(props: Omit<AppProps, "subscribeResize">): Promise<void> {
+export function restoreTerminalState(): void {
   if (process.stdin.isTTY) {
-    process.stdin.resume();
-    process.stdin.setRawMode(true);
+    try {
+      process.stdin.setRawMode(false);
+    } catch {}
+    try {
+      process.stdin.pause();
+    } catch {}
   }
+  if (process.stdout.isTTY) {
+    try {
+      // Disable bracketed paste and ensure cursor is visible on exit/crash
+      process.stdout.write("\x1B[?2004l\x1B[?25h");
+    } catch {}
+  }
+}
 
+export async function startInkTui(props: Omit<AppProps, "subscribeResize">): Promise<void> {
   const inkResizeListeners = new Set<(...args: any[]) => void>();
   const appResizeListeners = new Set<() => void>();
   let resizeTimer: NodeJS.Timeout | undefined;
@@ -25,6 +37,11 @@ export async function startInkTui(props: Omit<AppProps, "subscribeResize">): Pro
       if (process.stdout.isTTY) {
         process.stdout.write("\x1B[2J\x1B[3J\x1B[H");
       }
+      for (const listener of inkResizeListeners) {
+        try {
+          listener();
+        } catch {}
+      }
       for (const listener of appResizeListeners) {
         listener();
       }
@@ -36,7 +53,7 @@ export async function startInkTui(props: Omit<AppProps, "subscribeResize">): Pro
   }
 
   // Proxy process.stdout so Ink's internal `resize` listener is debounced and
-  // preceded by a full screen clear, preventing macOS Terminal reflow ghosting.
+  // preceded by a full screen clear, preventing terminal reflow ghosting.
   const debouncedStdout = new Proxy(process.stdout, {
     get(target, prop, receiver) {
       if (prop === "on" || prop === "addListener") {
@@ -82,10 +99,6 @@ export async function startInkTui(props: Omit<AppProps, "subscribeResize">): Pro
     if (process.stdout.isTTY) {
       process.stdout.off("resize", handleRawResize);
     }
-    if (process.stdin.isTTY) {
-      try {
-        process.stdin.setRawMode(false);
-      } catch {}
-    }
+    restoreTerminalState();
   }
 }

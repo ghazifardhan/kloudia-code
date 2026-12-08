@@ -1,6 +1,7 @@
 import { snapshotChanges, verifyChanges } from "./verification";
 import { runAgentLoop } from "./agent";
 import type { AcpAgentClient } from "./acp-client";
+import { getTaggedFiles } from "./context";
 import { getSessionWorkspace, loadWorkSummary, saveSession } from "./session";
 import type { AgentUiCallbacks } from "./tui/types";
 
@@ -62,6 +63,18 @@ export async function runCliTurn({ prompt, history, sessionId, client, mode, sig
     changed.length && `Changed files: ${excerpt(changed.join(", "), 500)}`,
     verification && `Tests: ${excerpt(verification, 500)}`,
   ].filter(Boolean).join("\n");
-  await saveSession(sessionId, updatedHistory, [...previous.slice(-2), entry], workspace);
+  await saveSession(
+    sessionId,
+    updatedHistory,
+    [...previous.slice(-2), entry],
+    workspace,
+    {
+      mode,
+      taggedFiles: getTaggedFiles(),
+      acpSessionIds: client?.currentSessionId
+        ? { [client.provider]: client.currentSessionId }
+        : undefined,
+    }
+  );
   return { response, updatedHistory, failed };
 }

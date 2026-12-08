@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { Box, Text, useInput } from "ink";
 import fuzzy from "fuzzy";
 
@@ -50,6 +50,7 @@ export function Composer({
   const [cursorCol, setCursorCol] = useState(0);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [suggestionIdx, setSuggestionIdx] = useState(0);
+  const lastCtrlCAtRef = useRef<number>(0);
 
   const currentLine = lines[cursorLine] ?? "";
 
@@ -132,7 +133,13 @@ export function Composer({
           setHistoryIdx(-1);
           setSuggestionIdx(0);
         } else if (isStreaming && onCancelStream) {
-          onCancelStream();
+          const now = Date.now();
+          if (now - lastCtrlCAtRef.current < 1500) {
+            onExit();
+          } else {
+            lastCtrlCAtRef.current = now;
+            onCancelStream();
+          }
         } else {
           onExit();
         }

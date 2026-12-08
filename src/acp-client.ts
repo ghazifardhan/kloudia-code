@@ -19,7 +19,8 @@ import {
 } from "@agentclientprotocol/sdk";
 import { loadSettings, saveSettings } from "./settings";
 import { renderMarkdown, startToolProgress, stopToolProgress } from "./ui";
-import { getTaggedFiles, isImageFile } from "./context";
+import { getTaggedFiles, isImageFile, MAX_TOTAL_TAGGED_CHARS, readSafeTaggedFile } from "./context";
+import { runProcessAsync } from "./tools";
 import { buildSimpleDiff, type DiffSummary } from "./tui/diff";
 import type { AgentUiCallbacks, PermissionRequestPayload } from "./tui/types";
 import pkg from "../package.json";
@@ -58,15 +59,276 @@ export interface AcpAccountInfo {
   authMethodId?: string;
 }
 
+export interface AcpContextUsage {
+  used: number;
+  size: number;
+  cost?: { amount: number; currency: string } | null;
+  updatedAt: string;
+}
+
+export interface AcpTurnUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+  thoughtTokens?: number;
+  totalTokens?: number;
+}
+
+export interface AcpQuotaBucket {
+  id: string;
+  name: string;
+  description?: string;
+  window?: string;
+  remainingFraction: number;
+  resetTime?: string;
+}
+
+export interface AcpQuotaGroup {
+  name: string;
+  description?: string;
+  buckets: AcpQuotaBucket[];
+}
+
+export interface AcpUsageReport {
+  provider: AcpProviderId;
+  account: AcpAccountInfo;
+  model?: string;
+  sessionId?: string;
+  contextUsage?: AcpContextUsage;
+  lastTurnUsage?: AcpTurnUsage;
+  totalTurnTokens: number;
+  quotaGroups?: AcpQuotaGroup[];
+  quotaDescription?: string;
+  quotaText?: string;
+  quotaError?: string;
+}
+
+export function formatResetCountdown(resetTime?: string, description?: string): string {
+  if (resetTime) {
+    const targetMs = Date.parse(resetTime);
+    if (!Number.isNaN(targetMs)) {
+      const diffMs = targetMs - Date.now();
+      if (diffMs <= 0) return "refreshing soon";
+      const totalMins = Math.floor(diffMs / 60000);
+      const days = Math.floor(totalMins / (60 * 24));
+      const hours = Math.floor((totalMins % (60 * 24)) / 60);
+      const mins = totalMins % 60;
+      if (days > 0) return `resets in ${days}d ${hours}h`;
+      if (hours > 0) return `resets in ${hours}h ${mins}m`;
+      return `resets in ${Math.max(1, mins)}m`;
+    }
+  }
+  if (description) {
+    const m = description.match(/refresh(?:es)?\s+in\s+([^.]+)/i);
+    if (m?.[1]) return `resets in ${m[1].trim()}`;
+  }
+  return resetTime || "";
+}
+
+export function renderGraphicBar(fraction: number, width: number = 24): { bar: string; pct: number } {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(fraction) ? fraction : 0));
+  const pct = Math.round(clamped * 100);
+  const filled = Math.round(clamped * width);
+  const empty = Math.max(0, width - filled);
+  return {
+    bar: "█".repeat(filled) + "░".repeat(empty),
+    pct,
+  };
+}
+
+function parseRemainingFraction(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw > 1 ? raw / 100 : raw;
+  }
+  if (typeof raw === "string") {
+    const cleaned = raw.trim().replace(/%$/, "");
+    const num = Number(cleaned);
+    if (Number.isFinite(num)) {
+      return raw.includes("%") || num > 1 ? num / 100 : num;
+    }
+  }
+  return undefined;
+}
+
+function extractQuotaData(raw: unknown): {
+  groups: AcpQuotaGroup[];
+  description?: string;
+} {
+  if (!raw || typeof raw !== "object") return { groups: [] };
+  const obj = raw as Record<string, any>;
+  const data = obj.command?.data && typeof obj.command.data === "object" ? obj.command.data : obj;
+  const description = typeof data.description === "string" ? data.description : undefined;
+
+  if (Array.isArray(data.groups)) {
+    const groups: AcpQuotaGroup[] = [];
+    for (const g of data.groups) {
+      if (!g || typeof g !== "object") continue;
+      const buckets: AcpQuotaBucket[] = [];
+      if (Array.isArray(g.buckets)) {
+        for (const b of g.buckets) {
+          if (!b || typeof b !== "object") continue;
+          const frac =
+            parseRemainingFraction(b.remaining_fraction ?? b.remainingFraction ?? b.remaining) ?? 0;
+          buckets.push({
+            id: String(b.id || b.window || b.name || buckets.length),
+            name: String(b.name || b.window || b.id || "Limit"),
+            description: typeof b.description === "string" ? b.description : undefined,
+            window: typeof b.window === "string" ? b.window : undefined,
+            remainingFraction: Math.max(0, Math.min(1, frac)),
+            resetTime: typeof b.reset_time === "string" ? b.reset_time : typeof b.resetTime === "string" ? b.resetTime : undefined,
+          });
+        }
+      }
+      groups.push({
+        name: String(g.name || "Models"),
+        description: typeof g.description === "string" ? g.description : undefined,
+        buckets,
+      });
+    }
+    if (groups.length > 0) return { groups, description };
+  }
+
+  if (Array.isArray(data.models)) {
+    const buckets: AcpQuotaBucket[] = [];
+    for (const m of data.models) {
+      if (!m || typeof m !== "object") continue;
+      const frac = parseRemainingFraction(m.remaining_fraction ?? m.remainingFraction ?? m.remaining);
+      if (frac === undefined) continue;
+      buckets.push({
+        id: String(m.id || m.modelId || m.model || buckets.length),
+        name: String(m.name || m.model || m.modelId || "Model"),
+        remainingFraction: Math.max(0, Math.min(1, frac)),
+        resetTime: typeof m.resetAt === "string" ? m.resetAt : typeof m.reset_time === "string" ? m.reset_time : undefined,
+      });
+    }
+    if (buckets.length > 0) {
+      return { groups: [{ name: "Models", buckets }], description };
+    }
+  }
+
+  return { groups: [], description };
+}
+
+function colorizeBar(bar: string, pct: number): string {
+  if (pct >= 50) return pc.green(bar);
+  if (pct >= 20) return pc.yellow(bar);
+  return pc.red(bar);
+}
+
+export function formatAcpUsageReport(report: AcpUsageReport): string {
+  const providerName = report.provider === "codex" ? "Codex" : "Antigravity";
+  const lines: string[] = [pc.bold(pc.cyan(`✦ ${providerName} ACP Usage`))];
+
+  const accountParts = [report.account.email, report.account.tier].filter(Boolean);
+  if (accountParts.length > 0) {
+    lines.push(`  ${pc.gray("Account:")} ${accountParts.join(" · ")}`);
+  }
+  if (report.model) {
+    lines.push(`  ${pc.gray("Model:")}   ${report.model}`);
+  }
+
+  if (report.quotaGroups && report.quotaGroups.length > 0) {
+    for (const group of report.quotaGroups) {
+      lines.push("");
+      lines.push(`  ${pc.bold(group.name)}${group.description ? pc.gray(` — ${group.description}`) : ""}`);
+      for (const b of group.buckets) {
+        const { bar, pct } = renderGraphicBar(b.remainingFraction, 24);
+        const label = b.name.replace(/\s+Remaining$/i, "").padEnd(18);
+        const reset = formatResetCountdown(b.resetTime, b.description);
+        lines.push(
+          `    ${label} ${colorizeBar(bar, pct)} ${pc.bold(`${String(pct).padStart(3)}%`)} left${reset ? pc.gray(` · ↻ ${reset}`) : ""}`
+        );
+      }
+    }
+  } else if (report.quotaText) {
+    lines.push("", report.quotaText);
+  } else if (report.quotaError) {
+    lines.push("", `  ${pc.yellow("⚠")} ${report.quotaError}`);
+  }
+
+  if (report.contextUsage) {
+    const { used, size, cost } = report.contextUsage;
+    const ratio = size > 0 ? Math.max(0, Math.min(1, used / size)) : 0;
+    const { bar, pct } = renderGraphicBar(ratio, 20);
+    const costStr =
+      cost && typeof cost.amount === "number"
+        ? ` · ${cost.amount.toFixed(4)} ${cost.currency || "USD"}`
+        : "";
+    lines.push("");
+    lines.push(
+      `  ${pc.gray("Session Context:")} ${colorizeBar(bar, 100 - pct)} ${used.toLocaleString()} / ${size.toLocaleString()} tokens (${pct}%)${costStr}`
+    );
+  }
+
+  if (report.lastTurnUsage) {
+    const u = report.lastTurnUsage;
+    const parts: string[] = [];
+    if (typeof u.inputTokens === "number") parts.push(`in=${u.inputTokens.toLocaleString()}`);
+    if (typeof u.outputTokens === "number") parts.push(`out=${u.outputTokens.toLocaleString()}`);
+    if (typeof u.cachedReadTokens === "number") parts.push(`cached=${u.cachedReadTokens.toLocaleString()}`);
+    if (typeof u.thoughtTokens === "number") parts.push(`thought=${u.thoughtTokens.toLocaleString()}`);
+    if (typeof u.totalTokens === "number") parts.push(`total=${u.totalTokens.toLocaleString()}`);
+    if (parts.length > 0) {
+      lines.push(`  ${pc.gray("Last Turn:")} ${parts.join(" · ")}`);
+    }
+  }
+  if (report.totalTurnTokens > 0) {
+    lines.push(`  ${pc.gray("Cumulative:")} ${report.totalTurnTokens.toLocaleString()} tokens`);
+  }
+
+  return lines.join("\n");
+}
+
 function commandExists(cmd: string): boolean {
   try {
     const res = spawnSync(process.platform === "win32" ? "where" : "which", [cmd], {
       stdio: "ignore",
+      timeout: 2000,
     });
     return res.status === 0;
   } catch {
     return false;
   }
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error(`${label} cancelled by user.`));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`${label} cancelled by user.`));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s.`));
+    }, timeoutMs);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
 function formatPlanTier(planType?: string): string | undefined {
@@ -93,6 +355,11 @@ export class AcpAgentClient {
   private currentModelId?: string;
   private configOptions: AcpConfigOption[] = [];
   private permissionHandler: ((req: PermissionRequestPayload) => Promise<string>) | null = null;
+  private disconnectListeners = new Set<(err: Error) => void>();
+  private connectPromise: Promise<InitializeResponse> | null = null;
+  private lastContextUsage?: AcpContextUsage;
+  private lastTurnUsage?: AcpTurnUsage;
+  private totalTurnTokens: number = 0;
 
   constructor(provider: AcpProviderId = "antigravity") {
     this.provider = provider;
@@ -328,63 +595,115 @@ export class AcpAgentClient {
     return { command, args, settings };
   }
 
-  async connect(): Promise<InitializeResponse> {
+  private notifyDisconnect(err: Error): void {
+    for (const listener of [...this.disconnectListeners]) {
+      try {
+        listener(err);
+      } catch {}
+    }
+    this.disconnectListeners.clear();
+  }
+
+  async connect(signal?: AbortSignal): Promise<InitializeResponse> {
     if (this.isConnected && this.initResponse) {
       return this.initResponse;
     }
-
-    const { command, args } = await this.buildSpawnSpec();
-    this.stderrBuffer = "";
-
-    const child = spawn(command, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      cwd: process.cwd(),
-      env: process.env,
-    });
-
-    child.stderr?.on("data", (chunk: Buffer) => {
-      this.stderrBuffer += chunk.toString();
-      if (this.stderrBuffer.length > 4000) {
-        this.stderrBuffer = this.stderrBuffer.slice(-4000);
-      }
-    });
-
-    child.on("exit", () => {
-      this.activeSession = null;
-      this.connection = null;
-      this.child = null;
-    });
-
-    this.child = child;
-
-    if (!child.stdin || !child.stdout) {
-      throw new Error(`Failed to open stdio streams for ${command}`);
+    if (this.connectPromise) {
+      return await withTimeout(this.connectPromise, 20000, `${this.displayName} ACP connect`, signal);
     }
 
-    const stream = ndJsonStream(
-      Writable.toWeb(child.stdin) as unknown as WritableStream<Uint8Array>,
-      Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>
-    );
+    const doConnect = async (): Promise<InitializeResponse> => {
+      const { command, args } = await this.buildSpawnSpec();
+      this.stderrBuffer = "";
 
-    const app = client().onRequest(
-      "session/request_permission",
-      async ({ params }) => await this.handlePermissionRequest(params)
-    );
+      const child = spawn(command, args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        cwd: process.cwd(),
+        env: process.env,
+      });
 
-    const conn = app.connect(stream);
-    this.connection = conn;
+      child.stderr?.on("data", (chunk: Buffer) => {
+        this.stderrBuffer += chunk.toString();
+        if (this.stderrBuffer.length > 4000) {
+          this.stderrBuffer = this.stderrBuffer.slice(-4000);
+        }
+      });
 
-    const init = await conn.agent.request("initialize", {
-      protocolVersion: PROTOCOL_VERSION,
-      clientInfo: {
-        name: "kloudia-code",
-        version: pkg.version || "1.16.1",
-      },
-      clientCapabilities: {},
-    });
+      const formatFailure = (reason: string) => {
+        const stderr = this.stderrBuffer.trim();
+        return new Error(stderr ? `${reason}\n${stderr}` : reason);
+      };
 
-    this.initResponse = init;
-    return init;
+      let spawnReject: ((err: Error) => void) | null = null;
+      const earlyFailure = new Promise<never>((_, reject) => {
+        spawnReject = reject;
+      });
+      // Prevent unhandled rejection if initialize wins the race first
+      void earlyFailure.catch(() => {});
+
+      child.on("error", (err: Error) => {
+        const failure = formatFailure(`Failed to start ${command}: ${err.message}`);
+        this.activeSession = null;
+        this.connection = null;
+        this.child = null;
+        spawnReject?.(failure);
+        this.notifyDisconnect(failure);
+      });
+
+      child.on("exit", (code, sig) => {
+        const reason = sig ? `${command} exited (signal ${sig})` : `${command} exited with code ${code ?? "unknown"}`;
+        const failure = formatFailure(reason);
+        this.activeSession = null;
+        this.connection = null;
+        this.child = null;
+        spawnReject?.(failure);
+        this.notifyDisconnect(failure);
+      });
+
+      this.child = child;
+
+      if (!child.stdin || !child.stdout) {
+        throw new Error(`Failed to open stdio streams for ${command}`);
+      }
+
+      const stream = ndJsonStream(
+        Writable.toWeb(child.stdin) as unknown as WritableStream<Uint8Array>,
+        Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>
+      );
+
+      const app = client().onRequest(
+        "session/request_permission",
+        async ({ params }) => await this.handlePermissionRequest(params)
+      );
+
+      const conn = app.connect(stream);
+      this.connection = conn;
+
+      const init = await Promise.race([
+        conn.agent.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: {
+            name: "kloudia-code",
+            version: pkg.version || "1.17.0",
+          },
+          clientCapabilities: {},
+        }),
+        earlyFailure,
+      ]);
+
+      this.initResponse = init;
+      return init;
+    };
+
+    this.connectPromise = doConnect();
+    try {
+      return await withTimeout(this.connectPromise, 20000, `${this.displayName} ACP initialize`, signal);
+    } catch (err) {
+      await this.close().catch(() => {});
+      throw err;
+    } finally {
+      this.connectPromise = null;
+    }
   }
 
   private async handlePermissionRequest(
@@ -499,13 +818,18 @@ export class AcpAgentClient {
     return { diff, command };
   }
 
-  async authenticateWithMethod(methodId: string): Promise<AcpAccountInfo> {
-    await this.connect();
+  async authenticateWithMethod(methodId: string, signal?: AbortSignal): Promise<AcpAccountInfo> {
+    await this.connect(signal);
     this.authMethodId = methodId;
-    const authRes: any = await this.connection!.agent.request("authenticate", { methodId });
+    const authRes: any = await withTimeout(
+      this.connection!.agent.request("authenticate", { methodId }),
+      120000,
+      `${this.displayName} authentication`,
+      signal
+    );
     this.accountTier = this.extractTier(authRes?._meta) || this.accountTier;
     await this.persistProviderSettings({ authMethodId: methodId, setActiveProvider: true });
-    await this.ensureSession();
+    await this.ensureSession("build", signal);
     return await this.getAccountInfo();
   }
 
@@ -609,14 +933,19 @@ export class AcpAgentClient {
     await this.connect();
   }
 
-  async ensureSession(mode: "build" | "plan" = "build"): Promise<ActiveSession> {
-    await this.connect();
+  async ensureSession(mode: "build" | "plan" = "build", signal?: AbortSignal): Promise<ActiveSession> {
+    await this.connect(signal);
     if (!this.connection) {
       throw new Error("ACP connection not initialized.");
     }
 
     if (!this.activeSession) {
-      this.activeSession = await this.connection.agent.buildSession(process.cwd()).start();
+      this.activeSession = await withTimeout(
+        this.connection.agent.buildSession(process.cwd()).start(),
+        25000,
+        `${this.displayName} session startup`,
+        signal
+      );
       const resp: any = this.activeSession.newSessionResponse;
       if (resp?.models?.availableModels) {
         this.availableModels = resp.models.availableModels;
@@ -669,10 +998,14 @@ export class AcpAgentClient {
       throw new Error("ACP session is not active.");
     }
 
-    await this.connection.agent.request("session/set_model", {
-      sessionId: this.activeSession.sessionId,
-      modelId,
-    });
+    await withTimeout(
+      this.connection.agent.request("session/set_model", {
+        sessionId: this.activeSession.sessionId,
+        modelId,
+      }),
+      15000,
+      `${this.displayName} set_model`
+    );
     this.currentModelId = modelId;
 
     if (persist) {
@@ -688,11 +1021,15 @@ export class AcpAgentClient {
       throw new Error("ACP session is not active.");
     }
 
-    const res: any = await this.connection.agent.request("session/set_config_option", {
-      sessionId: this.activeSession.sessionId,
-      configId,
-      value,
-    });
+    const res: any = await withTimeout(
+      this.connection.agent.request("session/set_config_option", {
+        sessionId: this.activeSession.sessionId,
+        configId,
+        value,
+      }),
+      15000,
+      `${this.displayName} set_config_option`
+    );
 
     if (res?.configOptions) {
       this.configOptions = this.normalizeConfigOptions(res.configOptions);
@@ -707,28 +1044,119 @@ export class AcpAgentClient {
 
   resetSession(): void {
     this.contextualizedSession = undefined;
+    this.lastContextUsage = undefined;
+    this.lastTurnUsage = undefined;
+    this.totalTurnTokens = 0;
     this.activeSession?.dispose();
     this.activeSession = null;
+  }
+
+  getSessionUsage(): { contextUsage?: AcpContextUsage; lastTurnUsage?: AcpTurnUsage; totalTurnTokens: number } {
+    return {
+      contextUsage: this.lastContextUsage,
+      lastTurnUsage: this.lastTurnUsage,
+      totalTurnTokens: this.totalTurnTokens,
+    };
+  }
+
+  async getUsageReport(signal?: AbortSignal): Promise<AcpUsageReport> {
+    const account = await this.getAccountInfo();
+    const mod = this.getCurrentModel();
+    const report: AcpUsageReport = {
+      provider: this.provider,
+      account,
+      model: mod.name || mod.modelId,
+      sessionId: this.currentSessionId,
+      contextUsage: this.lastContextUsage,
+      lastTurnUsage: this.lastTurnUsage,
+      totalTurnTokens: this.totalTurnTokens,
+    };
+
+    if (this.provider === "antigravity") {
+      const { command } = await this.buildSpawnSpec();
+      const res = await runProcessAsync(command, ["usage", "--json"], {
+        timeoutMs: 10000,
+        signal,
+        env: { ...process.env, PAGER: "cat", TERM: "dumb" },
+      });
+
+      if (res.aborted) {
+        throw new Error("Usage check cancelled by user.");
+      }
+      if (res.timedOut) {
+        report.quotaError = `Timed out running '${command} usage --json'.`;
+      } else if (res.error) {
+        report.quotaError = `Failed to run '${command} usage': ${res.error.message}`;
+      } else if (res.code === 0 && res.stdout.trim()) {
+        try {
+          const parsed = JSON.parse(res.stdout.trim());
+          const { groups, description } = extractQuotaData(parsed);
+          if (groups.length > 0) {
+            report.quotaGroups = groups;
+            report.quotaDescription = description;
+          } else if (typeof parsed?.response === "string" && parsed.response.trim()) {
+            report.quotaText = parsed.response.trim();
+          } else {
+            report.quotaText = res.stdout.trim();
+          }
+        } catch {
+          report.quotaText = res.stdout.trim();
+        }
+      } else {
+        const plain = await runProcessAsync(command, ["usage"], {
+          timeoutMs: 10000,
+          signal,
+          env: { ...process.env, PAGER: "cat", TERM: "dumb" },
+        });
+        if (plain.aborted) {
+          throw new Error("Usage check cancelled by user.");
+        }
+        if (plain.code === 0 && plain.stdout.trim()) {
+          report.quotaText = plain.stdout.trim();
+        } else {
+          const msg = (plain.stderr || plain.stdout || res.stderr || res.stdout).trim();
+          report.quotaError = msg || `${command} usage exited with code ${plain.code ?? res.code ?? "unknown"}`;
+        }
+      }
+    } else {
+      report.quotaError = "Codex ACP does not expose a separate CLI quota endpoint; live session/turn token metrics appear above once a prompt runs.";
+    }
+
+    return report;
   }
 
   private async buildPromptBlocks(userPrompt: string): Promise<ContentBlock[]> {
     const blocks: ContentBlock[] = [{ type: "text", text: userPrompt }];
     const tagged = getTaggedFiles();
+    let usedChars = 0;
 
     for (const filePath of tagged) {
+      const rel = path.relative(process.cwd(), filePath);
       try {
         if (isImageFile(filePath)) {
-          const buf = await readFile(filePath);
-          const ext = path.extname(filePath).toLowerCase().replace(".", "");
-          const mimeType = ext === "jpg" ? "image/jpeg" : `image/${ext}`;
-          blocks.push({
-            type: "image",
-            mimeType,
-            data: buf.toString("base64"),
-          });
+          const img = await readSafeTaggedFile(filePath);
+          if (img.kind === "image" && img.mimeType) {
+            blocks.push({
+              type: "image",
+              mimeType: img.mimeType,
+              data: img.content,
+            });
+          }
         } else {
-          const rel = path.relative(process.cwd(), filePath);
-          const content = await readFile(filePath, "utf-8");
+          if (usedChars >= MAX_TOTAL_TAGGED_CHARS) {
+            blocks.push({
+              type: "text",
+              text: `\n[Skipped ${rel}: tagged context budget reached]`,
+            });
+            continue;
+          }
+          const res = await readSafeTaggedFile(filePath);
+          const remaining = MAX_TOTAL_TAGGED_CHARS - usedChars;
+          const content =
+            res.content.length > remaining
+              ? `${res.content.slice(0, Math.max(0, remaining))}\n... [Truncated due to total tagged context budget] ...`
+              : res.content;
+          usedChars += content.length;
           blocks.push({
             type: "text",
             text: `\n\`\`\`${rel}\n${content}\n\`\`\``,
@@ -778,12 +1206,20 @@ export class AcpAgentClient {
   ): Promise<AcpPromptResult> {
     const callbacks = options.callbacks;
     const silentConsole = Boolean(options.quiet || callbacks);
-    const session = await this.ensureSession(options.mode || "build");
+    const session = await this.ensureSession(options.mode || "build", options.signal);
     const blocks = await this.buildPromptBlocks(userPrompt);
 
     if (this.contextualizedSession !== session && options.resumeContext) {
       blocks.unshift({ type: "text", text: "Prior conversation notes for reference:\n" + options.resumeContext });
     }
+
+    const loopController = new AbortController();
+    let disconnectError: Error | null = null;
+    const onDisconnect = (err: Error) => {
+      disconnectError = err;
+      loopController.abort(err);
+    };
+    this.disconnectListeners.add(onDisconnect);
 
     const onAbort = () => {
       if (this.connection && this.activeSession) {
@@ -791,10 +1227,12 @@ export class AcpAgentClient {
           .notify("session/cancel", { sessionId: this.activeSession.sessionId })
           .catch(() => {});
       }
+      loopController.abort(new Error("Prompt cancelled by user."));
     };
 
     if (options.signal) {
       if (options.signal.aborted) {
+        this.disconnectListeners.delete(onDisconnect);
         throw new Error("Prompt cancelled by user.");
       }
       options.signal.addEventListener("abort", onAbort, { once: true });
@@ -809,14 +1247,79 @@ export class AcpAgentClient {
     const activeToolTitles = new Map<string, string>();
 
     const promptPromise = session.prompt(blocks);
+    let promptError: unknown = null;
+    let promptRejected = false;
+    let turnCompleted = false;
+    // Attach immediately so a fast RPC rejection cannot trigger UnhandledPromiseRejection
+    // or strand session.nextUpdate() waiting forever.
+    const promptSettled = promptPromise.then(
+      (res: any) => {
+        turnCompleted = true;
+        if (res?.usage && typeof res.usage === "object") {
+          this.lastTurnUsage = {
+            inputTokens: typeof res.usage.inputTokens === "number" ? res.usage.inputTokens : undefined,
+            outputTokens: typeof res.usage.outputTokens === "number" ? res.usage.outputTokens : undefined,
+            cachedReadTokens: typeof res.usage.cachedReadTokens === "number" ? res.usage.cachedReadTokens : undefined,
+            cachedWriteTokens: typeof res.usage.cachedWriteTokens === "number" ? res.usage.cachedWriteTokens : undefined,
+            thoughtTokens: typeof res.usage.thoughtTokens === "number" ? res.usage.thoughtTokens : undefined,
+            totalTokens: typeof res.usage.totalTokens === "number" ? res.usage.totalTokens : undefined,
+          };
+          const total =
+            typeof res.usage.totalTokens === "number"
+              ? res.usage.totalTokens
+              : (Number(res.usage.inputTokens) || 0) + (Number(res.usage.outputTokens) || 0);
+          this.totalTurnTokens += total;
+        }
+      },
+      (err) => {
+        promptError = err;
+        promptRejected = true;
+        loopController.abort(err);
+      }
+    );
+
+    const abortPromise = new Promise<never>((_, reject) => {
+      if (loopController.signal.aborted) {
+        reject(loopController.signal.reason ?? new Error("Prompt cancelled by user."));
+        return;
+      }
+      loopController.signal.addEventListener(
+        "abort",
+        () => reject(loopController.signal.reason ?? new Error("Prompt cancelled by user.")),
+        { once: true }
+      );
+    });
+    void abortPromise.catch(() => {});
 
     try {
       while (true) {
         if (options.signal?.aborted) {
           throw new Error("Prompt cancelled by user.");
         }
+        if (promptRejected) {
+          throw promptError;
+        }
+        if (disconnectError) {
+          throw disconnectError;
+        }
 
-        const msg = await session.nextUpdate();
+        let msg;
+        try {
+          const nextPromise = session.nextUpdate();
+          void nextPromise.catch(() => {});
+          msg = await Promise.race([nextPromise, abortPromise]);
+        } catch (err) {
+          if (options.signal?.aborted) {
+            throw new Error("Prompt cancelled by user.");
+          }
+          if (promptRejected) {
+            throw promptError;
+          }
+          if (disconnectError) {
+            throw disconnectError;
+          }
+          throw err;
+        }
 
         if (msg.kind === "stop") {
           break;
@@ -860,19 +1363,36 @@ export class AcpAgentClient {
           } else if (update.status === "in_progress") {
             callbacks?.onToolUpdate?.(update.toolCallId, "running", title, undefined, extractedOutput);
           }
+        } else if (update.sessionUpdate === "usage_update") {
+          this.lastContextUsage = {
+            used: Number((update as any).used) || 0,
+            size: Number((update as any).size) || 0,
+            cost: (update as any).cost ?? null,
+            updatedAt: new Date().toISOString(),
+          };
         }
       }
 
-      await promptPromise;
+      await promptSettled;
+      if (promptRejected) {
+        throw promptError;
+      }
     } catch (err: any) {
       if (!spinnerStopped && !silentConsole) {
         stopToolProgress();
       }
-      if (this.stderrBuffer.trim() && !err.message?.includes("cancelled")) {
+      if (options.signal?.aborted || err?.message?.includes("cancelled")) {
+        if (!turnCompleted) {
+          this.resetSession();
+        }
+        throw new Error("Prompt cancelled by user.");
+      }
+      if (this.stderrBuffer.trim()) {
         throw new Error(`${err.message}\n${pc.gray(this.stderrBuffer.trim())}`);
       }
       throw err;
     } finally {
+      this.disconnectListeners.delete(onDisconnect);
       options.signal?.removeEventListener("abort", onAbort);
     }
 
@@ -894,16 +1414,42 @@ export class AcpAgentClient {
   }
 
   async close(): Promise<void> {
+    this.notifyDisconnect(new Error(`${this.displayName} ACP connection closed.`));
     this.resetSession();
     try {
       this.connection?.close();
     } catch {}
     this.connection = null;
-    if (this.child && !this.child.killed) {
-      this.child.kill();
-    }
+    const child = this.child;
     this.child = null;
     this.initResponse = null;
+    if (child && !child.killed && child.exitCode === null) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(killTimer);
+          clearTimeout(waitTimer);
+          resolve();
+        };
+        child.once("exit", finish);
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          finish();
+          return;
+        }
+        const killTimer = setTimeout(() => {
+          try {
+            if (child.exitCode === null) child.kill("SIGKILL");
+          } catch {}
+        }, 250);
+        killTimer.unref?.();
+        const waitTimer = setTimeout(finish, 400);
+        waitTimer.unref?.();
+      });
+    }
   }
 }
 

@@ -100,7 +100,7 @@ export async function verifyChanges(root: string, files: string[], signal?: Abor
       signal?.throwIfAborted();
       const label = [command.program, ...command.args].map(s => /^[\w./-]+$/.test(s) ? s : JSON.stringify(s)).join(" ");
       const display = command.cwd === root ? label : `(${relative(root, command.cwd)}) ${label}`;
-      if (!(await confirmTestRun(display))) {
+      if (!(await confirmTestRun(display, signal))) {
         reports.push(`Skipped ${display} (requires approval).`);
         continue;
       }

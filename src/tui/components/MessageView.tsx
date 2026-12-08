@@ -4,6 +4,7 @@ import { renderMarkdown } from "../../ui";
 import { Banner } from "./Banner";
 import { DiffBlock } from "./DiffBlock";
 import { Spinner } from "./Spinner";
+import { UsageCard } from "./UsageCard";
 import type { ToolRunItem, TranscriptEntry } from "../types";
 
 function formatDuration(startedAt: number, endedAt?: number): string {
@@ -126,6 +127,10 @@ export function MessageView({
         <DiffBlock diff={entry.diff} maxLines={expandedDetails ? 120 : 30} />
       </Box>
     );
+  }
+
+  if (entry.kind === "usage") {
+    return <UsageCard report={entry.report} openaiUsage={entry.openaiUsage} />;
   }
 
   if (entry.kind === "notice") {

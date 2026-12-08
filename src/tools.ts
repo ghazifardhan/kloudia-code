@@ -1,11 +1,133 @@
 import { confirm, select } from "@clack/prompts";
 import { readFile, writeFile } from "fs/promises";
-import { execSync, spawn, spawnSync } from "child_process";
+import { spawn } from "child_process";
 import { createInterface } from "node:readline";
 import { startToolProgress, stopToolProgress } from "./ui";
 import { loadSkillContent } from "./skills";
 import { buildSimpleDiff, type DiffSummary } from "./tui/diff";
 import type { PermissionRequestPayload } from "./tui/types";
+
+interface RunProcessResult {
+  stdout: string;
+  stderr: string;
+  code: number | null;
+  timedOut: boolean;
+  aborted: boolean;
+  truncated: boolean;
+  error?: Error;
+}
+
+function killProcessTree(child: ReturnType<typeof spawn>, sig: NodeJS.Signals): void {
+  try {
+    if (process.platform !== "win32" && child.pid) {
+      process.kill(-child.pid, sig);
+      return;
+    }
+  } catch {}
+  try {
+    child.kill(sig);
+  } catch {}
+}
+
+export async function runProcessAsync(
+  command: string,
+  args: string[],
+  options: {
+    cwd?: string;
+    timeoutMs?: number;
+    maxBytes?: number;
+    signal?: AbortSignal;
+    env?: NodeJS.ProcessEnv;
+  } = {}
+): Promise<RunProcessResult> {
+  const timeoutMs = options.timeoutMs ?? 60000;
+  const maxBytes = options.maxBytes ?? 512 * 1024;
+
+  if (options.signal?.aborted) {
+    return {
+      stdout: "",
+      stderr: "",
+      code: null,
+      timedOut: false,
+      aborted: true,
+      truncated: false,
+    };
+  }
+
+  return await new Promise<RunProcessResult>((resolve) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      env: options.env ?? process.env,
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let totalBytes = 0;
+    let timedOut = false;
+    let aborted = false;
+    let truncated = false;
+    let settled = false;
+    let forceKillTimer: NodeJS.Timeout | undefined;
+
+    const finish = (code: number | null, error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve({ stdout, stderr, code, timedOut, aborted, truncated, error });
+    };
+
+    const terminate = () => {
+      killProcessTree(child, "SIGTERM");
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => {
+          killProcessTree(child, "SIGKILL");
+        }, 400);
+        forceKillTimer.unref?.();
+      }
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      terminate();
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      terminate();
+    }, timeoutMs);
+    timeoutTimer.unref?.();
+
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const appendChunk = (target: "stdout" | "stderr", chunk: Buffer) => {
+      if (truncated) return;
+      const remaining = maxBytes - totalBytes;
+      if (remaining <= 0) {
+        truncated = true;
+        terminate();
+        return;
+      }
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      totalBytes += slice.length;
+      const text = slice.toString("utf-8");
+      if (target === "stdout") stdout += text;
+      else stderr += text;
+      if (chunk.length > remaining) {
+        truncated = true;
+        terminate();
+      }
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => appendChunk("stdout", chunk));
+    child.stderr?.on("data", (chunk: Buffer) => appendChunk("stderr", chunk));
+    child.on("error", (err) => finish(null, err));
+    child.on("close", (code) => finish(code));
+  });
+}
 
 let alwaysAllowMap: Set<string> = new Set();
 let customPermissionHandler: ((req: PermissionRequestPayload) => Promise<string>) | null = null;
@@ -22,8 +144,10 @@ export function resetPermissions(): void {
 
 async function askPermission(
   action: string,
-  extra?: { diff?: DiffSummary; command?: string }
+  extra?: { diff?: DiffSummary; command?: string },
+  signal?: AbortSignal
 ): Promise<boolean> {
+  if (signal?.aborted) return false;
   const isAcpMode = process.argv[2] === "acp" || process.argv[2] === "--acp";
   if (isAcpMode) return true; // In ACP mode inside Zed, auto-allow or let ACP client handle permissions
 
@@ -41,6 +165,7 @@ async function askPermission(
         { optionId: "no", name: "No, deny", kind: "reject_once" },
       ],
     });
+    if (signal?.aborted) return false;
     if (decision === "always") {
       alwaysAllowMap.add(baseAction);
       return true;
@@ -72,15 +197,16 @@ async function askPermission(
   return allowed;
 }
 
-export async function confirmTestRun(command: string): Promise<boolean> {
+export async function confirmTestRun(command: string, signal?: AbortSignal): Promise<boolean> {
   if (!customPermissionHandler && !process.stdin.isTTY) return false;
-  const allowed = await askPermission(`test ${command}`);
+  const allowed = await askPermission(`test ${command}`, undefined, signal);
   if (!customPermissionHandler) stopToolProgress();
   return allowed;
 }
 
-async function searchCode(query: string, glob?: string): Promise<string> {
+async function searchCode(query: string, glob?: string, signal?: AbortSignal): Promise<string> {
   if (typeof query !== "string" || !query.trim()) return "Error: provide a search pattern.";
+  if (signal?.aborted) return "Search cancelled by user.";
   const flags = ["--no-config", "--line-number", "--with-filename", "--color=never",
     "--max-columns=240", "--max-columns-preview"];
   if (glob) flags.push("--glob", glob);
@@ -88,6 +214,12 @@ async function searchCode(query: string, glob?: string): Promise<string> {
   const matches: string[] = [];
   let errorText = "";
   let truncated = false;
+  let aborted = false;
+  const onAbort = () => {
+    aborted = true;
+    child.kill();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   child.stderr.on("data", chunk => { errorText = (errorText + chunk).slice(0, 1000); });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   lines.on("line", line => {
@@ -98,8 +230,17 @@ async function searchCode(query: string, glob?: string): Promise<string> {
     }
   });
   return await new Promise(resolve => {
-    child.on("error", error => resolve(`Error starting ripgrep (rg): ${error.message}`));
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+      lines.close();
+    };
+    child.on("error", error => {
+      cleanup();
+      resolve(`Error starting ripgrep (rg): ${error.message}`);
+    });
     child.on("close", code => {
+      cleanup();
+      if (aborted) return resolve("Search cancelled by user.");
       if (truncated) matches.push("[First 50 matches shown. Narrow your pattern or glob.]");
       else if (code === 1) return resolve("No matches.");
       else if (code !== 0) return resolve(`Error searching code: ${errorText.trim() || code}`);
@@ -230,10 +371,18 @@ export const toolsDefinition = [
   },
 ];
 
-export async function executeTool(name: string, args: Record<string, any>, runSubAgent?: (prompt: string, role?: string) => Promise<string>): Promise<string> {
+export async function executeTool(
+  name: string,
+  args: Record<string, any>,
+  runSubAgent?: (prompt: string, role?: string) => Promise<string>,
+  signal?: AbortSignal
+): Promise<string> {
   try {
+    if (signal?.aborted) {
+      return "Command cancelled by user.";
+    }
     switch (name) {
-      case "search_code": return searchCode(args.query, args.glob);
+      case "search_code": return await searchCode(args.query, args.glob, signal);
       case "read_file": {
         const filePath = args.path || args.file || args.filename || args.filePath || args.target;
         if (!filePath) return "Error: path argument is required for read_file";
@@ -249,13 +398,13 @@ export async function executeTool(name: string, args: Record<string, any>, runSu
           existing = await readFile(args.path, "utf-8");
         } catch {}
         const diff = buildSimpleDiff(existing, String(args.content ?? ""), args.path);
-        if (!(await askPermission(`write_file ${args.path}`, { diff }))) return "Permission denied by user.";
+        if (!(await askPermission(`write_file ${args.path}`, { diff }, signal))) return "Permission denied by user.";
         await writeFile(args.path, args.content, "utf-8");
         return `Successfully wrote to ${args.path}`;
       }
       case "edit_file": {
         const diff = buildSimpleDiff(String(args.oldString ?? ""), String(args.newString ?? ""), args.path);
-        if (!(await askPermission(`edit_file ${args.path}`, { diff }))) return "Permission denied by user.";
+        if (!(await askPermission(`edit_file ${args.path}`, { diff }, signal))) return "Permission denied by user.";
         const text = await readFile(args.path, "utf-8");
         if (!text.includes(args.oldString)) return "Error: oldString not found";
         const updated = text.replace(args.oldString, args.newString);
@@ -264,47 +413,57 @@ export async function executeTool(name: string, args: Record<string, any>, runSu
       }
       case "ls": {
         const target = args.path || ".";
-        const res = execSync(`ls -la "${target}"`, { encoding: "utf-8" });
-        return res;
+        const proc = await runProcessAsync("ls", ["-la", String(target)], {
+          timeoutMs: 15000,
+          signal,
+        });
+        if (proc.aborted) return "Command cancelled by user.";
+        if (proc.timedOut) return "Error: Directory listing timed out after 15 seconds.";
+        if (proc.error) return `Error listing directory: ${proc.error.message}`;
+        return proc.stdout || proc.stderr || "";
       }
       case "cd": {
         process.chdir(args.path);
         return `Changed directory to ${process.cwd()}`;
       }
       case "bash": {
-        if (!(await askPermission(`bash: ${args.command}`, { command: String(args.command ?? "") }))) {
+        if (!(await askPermission(`bash: ${args.command}`, { command: String(args.command ?? "") }, signal))) {
           return "Permission denied by user.";
         }
-        const proc = spawnSync("sh", ["-c", args.command], {
-          encoding: "utf-8",
-          timeout: 60000,
-          stdio: ["ignore", "pipe", "pipe"],
+        const proc = await runProcessAsync("sh", ["-c", String(args.command ?? "")], {
+          timeoutMs: 60000,
+          signal,
           env: { ...process.env, PAGER: "cat", GIT_PAGER: "cat", TERM: "dumb" },
         });
+        if (proc.aborted) {
+          return "Command cancelled by user.";
+        }
+        if (proc.timedOut) {
+          return "Error: Command execution timed out after 60 seconds. Long-running servers or interactive commands cannot be run synchronously.";
+        }
         if (proc.error) {
-          if ((proc.error as any).code === "ETIMEDOUT") {
-            return "Error: Command execution timed out after 60 seconds. Long-running servers or interactive commands cannot be run synchronously.";
-          }
           return `Command error: ${proc.error.message}`;
         }
-        const stdout = proc.stdout || "";
-        const stderr = proc.stderr || "";
-        return stderr ? `${stdout}\nSTDERR:\n${stderr}` : stdout;
+        const suffix = proc.truncated ? "\n[Output truncated at 512 KB]" : "";
+        return (proc.stderr ? `${proc.stdout}\nSTDERR:\n${proc.stderr}` : proc.stdout) + suffix;
       }
       case "git": {
-        const proc = spawnSync("git", args.args || [], {
-          encoding: "utf-8",
-          timeout: 60000,
-          stdio: ["ignore", "pipe", "pipe"],
+        const proc = await runProcessAsync("git", Array.isArray(args.args) ? args.args.map(String) : [], {
+          timeoutMs: 60000,
+          signal,
           env: { ...process.env, GIT_PAGER: "cat", PAGER: "cat", TERM: "dumb" },
         });
+        if (proc.aborted) {
+          return "Git command cancelled by user.";
+        }
+        if (proc.timedOut) {
+          return "Error: Git command timed out after 60 seconds.";
+        }
         if (proc.error) {
-          if ((proc.error as any).code === "ETIMEDOUT") {
-            return "Error: Git command timed out after 60 seconds.";
-          }
           return `Git error: ${proc.error.message}`;
         }
-        return proc.stdout || proc.stderr || "";
+        const suffix = proc.truncated ? "\n[Output truncated at 512 KB]" : "";
+        return (proc.stdout || proc.stderr || "") + suffix;
       }
       case "task": {
         if (!runSubAgent) return "Task delegation handler unavailable";

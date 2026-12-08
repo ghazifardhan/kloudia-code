@@ -26,7 +26,7 @@ export function PermissionPrompt({ request, onResolve }: PermissionPromptProps) 
       if (opt) onResolve(opt.optionId);
       return;
     }
-    if (key.escape || input === "n" || input === "N") {
+    if (key.escape || (key.ctrl && input === "c") || input === "n" || input === "N") {
       const reject =
         options.find((o) => o.kind === "reject_once" || o.kind === "reject_always") ||
         options[options.length - 1];

@@ -5,7 +5,7 @@ import { toolsDefinition, executeTool } from "./tools";
 import { buildSystemPrompt } from "./prompts";
 import { startToolProgress, stopToolProgress, renderMarkdown } from "./ui";
 import { getTaggedFiles, isImageFile, fileToDataUri } from "./context";
-import { saveSession } from "./session";
+import { saveSession, sanitizeSessionMessages } from "./session";
 import { truncateHistoricalToolOutputs, compressContext, estimateTokenCount } from "./compressor";
 import type { AgentUiCallbacks } from "./tui/types";
 
@@ -60,7 +60,7 @@ export async function runAgentLoop(
     }
   }
 
-  let workingHistory = truncateHistoricalToolOutputs(history);
+  let workingHistory = truncateHistoricalToolOutputs(sanitizeSessionMessages(history));
 
   let messages: any[] = [
     { role: "system", content: systemPrompt },
@@ -77,7 +77,7 @@ export async function runAgentLoop(
     } else {
       callbacks?.onStatus?.(`Compressing context (${initialTokens} tokens)...`);
     }
-    const compResult = await compressContext(workingHistory, client, settings.model || "gpt-4o");
+    const compResult = await compressContext(workingHistory, client, settings.model || "gpt-4o", { signal });
     if (compResult.isCompressed) {
       workingHistory = compResult.compressedHistory;
       messages = [
@@ -89,7 +89,7 @@ export async function runAgentLoop(
         console.log(pc.gray(`⚡ Context compressed: ${compResult.tokenBefore} ➔ ${compResult.tokenAfter} tokens (${Math.round((1 - compResult.tokenAfter / compResult.tokenBefore) * 100)}% reduction)\n`));
       } else {
         callbacks?.onStatus?.(
-          `Context compressed: ${compResult.tokenBefore} -> ${compResult.tokenAfter} tokens`
+          `Context compressed${compResult.usedFallback ? " (extractive)" : ""}: ${compResult.tokenBefore} -> ${compResult.tokenAfter} tokens`
         );
       }
     }
@@ -208,9 +208,12 @@ export async function runAgentLoop(
       } else {
         callbacks?.onToolStart?.(toolCallId, toolName, rawArgs);
       }
-      const result = await executeTool(toolName, args, async (subPrompt, role) => {
-        return await runSubAgent(subPrompt, role);
-      });
+      const result = await executeTool(
+        toolName,
+        args,
+        async (subPrompt, role) => await runSubAgent(subPrompt, role, signal),
+        signal
+      );
       const succeeded =
         !result.startsWith("Permission denied") &&
         !result.startsWith("Tool error") &&
@@ -235,7 +238,7 @@ export async function runAgentLoop(
   }
 }
 
-export async function runSubAgent(prompt: string, role?: string): Promise<string> {
+export async function runSubAgent(prompt: string, role?: string, signal?: AbortSignal): Promise<string> {
   const settings = await loadSettings();
   const client = new OpenAI({
     apiKey: settings.apiKey || "dummy",
@@ -253,12 +256,18 @@ export async function runSubAgent(prompt: string, role?: string): Promise<string
 
   let steps = 0;
   while (steps < 10) {
+    if (signal?.aborted) {
+      throw new Error("Sub-agent cancelled by user.");
+    }
     steps++;
-    const res = await client.chat.completions.create({
-      model: settings.model || "gpt-4o",
-      messages,
-      tools: subAgentTools,
-    });
+    const res = await client.chat.completions.create(
+      {
+        model: settings.model || "gpt-4o",
+        messages,
+        tools: subAgentTools,
+      },
+      { signal }
+    );
 
     const msg = res.choices[0].message;
     messages.push(msg);
@@ -268,12 +277,15 @@ export async function runSubAgent(prompt: string, role?: string): Promise<string
     }
 
     for (const call of msg.tool_calls) {
+      if (signal?.aborted) {
+        throw new Error("Sub-agent cancelled by user.");
+      }
       if (!call || !call.function) continue;
       let args = {};
       try {
         args = JSON.parse(call.function.arguments || "{}");
       } catch {}
-      const result = await executeTool(call.function.name, args);
+      const result = await executeTool(call.function.name, args, undefined, signal);
       messages.push({
         role: "tool",
         tool_call_id: call.id,

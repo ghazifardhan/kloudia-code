@@ -42,7 +42,13 @@ export function copyToClipboard(text: string): boolean {
 
   for (const [cmd, args] of candidates) {
     try {
-      const res = spawnSync(cmd, args, { input: text, encoding: "utf-8" });
+      // Ignore stdout/stderr so background clipboard helpers (e.g. xclip) don't hold pipes open and hang
+      const res = spawnSync(cmd, args, {
+        input: text,
+        encoding: "utf-8",
+        stdio: ["pipe", "ignore", "ignore"],
+        timeout: 3000,
+      });
       if (!res.error && res.status === 0) return true;
     } catch {}
   }
@@ -54,6 +60,8 @@ export function getGitModifiedFiles(cwd: string = process.cwd()): string[] {
     const res = spawnSync("git", ["status", "--porcelain"], {
       cwd,
       encoding: "utf-8",
+      timeout: 5000,
+      maxBuffer: 2 * 1024 * 1024,
     });
     if (res.error || res.status !== 0) return [];
     const files: string[] = [];
@@ -76,15 +84,16 @@ export function getGitDiffOutput(
   stagedOnly: boolean = false
 ): { raw: string; source: string } {
   try {
+    const opts = { cwd, encoding: "utf-8" as const, timeout: 5000, maxBuffer: 2 * 1024 * 1024 };
     if (stagedOnly) {
-      const staged = spawnSync("git", ["diff", "--cached"], { cwd, encoding: "utf-8" });
+      const staged = spawnSync("git", ["diff", "--cached"], opts);
       return { raw: staged.stdout || "", source: "Staged Git Diff" };
     }
-    const unstaged = spawnSync("git", ["diff"], { cwd, encoding: "utf-8" });
+    const unstaged = spawnSync("git", ["diff"], opts);
     if ((unstaged.stdout || "").trim()) {
       return { raw: unstaged.stdout || "", source: "Working Tree Git Diff" };
     }
-    const staged = spawnSync("git", ["diff", "--cached"], { cwd, encoding: "utf-8" });
+    const staged = spawnSync("git", ["diff", "--cached"], opts);
     if ((staged.stdout || "").trim()) {
       return { raw: staged.stdout || "", source: "Staged Git Diff" };
     }
