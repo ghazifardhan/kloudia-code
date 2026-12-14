@@ -68,7 +68,7 @@ export async function startAcpServer(): Promise<void> {
           },
           serverInfo: {
             name: "Kloudia ACP Server",
-            version: pkg.version || "1.18.0",
+            version: pkg.version || "1.18.1",
           },
         });
         return;

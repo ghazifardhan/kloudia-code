@@ -384,7 +384,7 @@ ${pc.bold("Options:")}
 
   // Interactive Claude Code-style Ink TUI
   await startInkTui({
-    version: pkg.version || "1.18.0",
+    version: pkg.version || "1.18.1",
     initialSessionId: sessionId,
     initialHistory: history,
     initialMode: sessionRecord?.mode,
