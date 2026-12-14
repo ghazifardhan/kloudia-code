@@ -25,7 +25,19 @@ import { buildSimpleDiff, type DiffSummary } from "./tui/diff";
 import type { AgentUiCallbacks, PermissionRequestPayload } from "./tui/types";
 import pkg from "../package.json";
 
-export type AcpProviderId = "antigravity" | "codex";
+export type AcpProviderId = "antigravity" | "codex" | "devin";
+
+export function getAcpProviderDisplayName(provider: AcpProviderId): string {
+  if (provider === "codex") return "Codex";
+  if (provider === "devin") return "Devin";
+  return "Antigravity";
+}
+
+function getAcpProviderCliColor(provider: AcpProviderId) {
+  if (provider === "codex") return pc.green;
+  if (provider === "devin") return pc.blue;
+  return pc.cyan;
+}
 
 export interface AcpPromptResult {
   response: string;
@@ -217,8 +229,9 @@ function colorizeBar(bar: string, pct: number): string {
 }
 
 export function formatAcpUsageReport(report: AcpUsageReport): string {
-  const providerName = report.provider === "codex" ? "Codex" : "Antigravity";
-  const lines: string[] = [pc.bold(pc.cyan(`✦ ${providerName} ACP Usage`))];
+  const providerName = getAcpProviderDisplayName(report.provider);
+  const headerColor = getAcpProviderCliColor(report.provider);
+  const lines: string[] = [pc.bold(headerColor(`✦ ${providerName} ACP Usage`))];
 
   const accountParts = [report.account.email, report.account.tier].filter(Boolean);
   if (accountParts.length > 0) {
@@ -353,6 +366,7 @@ export class AcpAgentClient {
   private authMethodId?: string;
   private availableModels: AcpModelOption[] = [];
   private currentModelId?: string;
+  private hasSessionModelsList: boolean = false;
   private configOptions: AcpConfigOption[] = [];
   private permissionHandler: ((req: PermissionRequestPayload) => Promise<string>) | null = null;
   private disconnectListeners = new Set<(err: Error) => void>();
@@ -366,7 +380,7 @@ export class AcpAgentClient {
   }
 
   get displayName(): string {
-    return this.provider === "codex" ? "Codex" : "Antigravity";
+    return getAcpProviderDisplayName(this.provider);
   }
 
   setPermissionHandler(handler: ((req: PermissionRequestPayload) => Promise<string>) | null): void {
@@ -449,6 +463,22 @@ export class AcpAgentClient {
     return result;
   }
 
+  private getModelConfigOption(): AcpConfigOption | undefined {
+    return this.configOptions.find((c) => c.category === "model" || c.id === "model");
+  }
+
+  private syncModelsFromConfigOptions(): void {
+    if (this.hasSessionModelsList) return;
+    const modelCfg = this.getModelConfigOption();
+    if (!modelCfg) return;
+    this.availableModels = modelCfg.options.map((opt) => ({
+      modelId: opt.value,
+      name: opt.name,
+      description: opt.description ?? null,
+    }));
+    this.currentModelId = modelCfg.currentValue;
+  }
+
   getCurrentModel(): { modelId?: string; name?: string } {
     const id = this.currentModelId;
     const found = this.availableModels.find((m) => m.modelId === id);
@@ -464,7 +494,7 @@ export class AcpAgentClient {
         const settings = await loadSettings();
         this.authMethodId = settings.antigravity?.authMethodId;
       }
-    } else {
+    } else if (this.provider === "codex") {
       const codexInfo = await this.readActiveCodexAccount();
       if (!this.accountEmail && codexInfo.email) {
         this.accountEmail = codexInfo.email;
@@ -476,6 +506,18 @@ export class AcpAgentClient {
         const settings = await loadSettings();
         this.authMethodId = settings.codex?.authMethodId || codexInfo.authMethodId;
       }
+    } else if (this.provider === "devin") {
+      const devinInfo = await this.readActiveDevinAccount();
+      if (!this.accountEmail && devinInfo.email) {
+        this.accountEmail = devinInfo.email;
+      }
+      if (!this.accountTier && devinInfo.tier) {
+        this.accountTier = devinInfo.tier;
+      }
+      if (!this.authMethodId) {
+        const settings = await loadSettings();
+        this.authMethodId = settings.devin?.authMethodId || devinInfo.authMethodId;
+      }
     }
 
     return {
@@ -483,6 +525,30 @@ export class AcpAgentClient {
       tier: this.accountTier,
       authMethodId: this.authMethodId,
     };
+  }
+
+  private async readActiveDevinAccount(): Promise<AcpAccountInfo> {
+    try {
+      const { command } = await this.buildSpawnSpec();
+      const res = await runProcessAsync(command, ["auth", "status"], {
+        timeoutMs: 5000,
+        env: { ...process.env, PAGER: "cat", TERM: "dumb" },
+      });
+      if (res.code !== 0 || !res.stdout) return {};
+      const emailMatch = res.stdout.match(/^\s*Email:\s*(.+)$/im);
+      const tierMatch = res.stdout.match(/^\s*Tier:\s*(.+)$/im);
+      const planMatch = res.stdout.match(/^\s*Plan:\s*(.+)$/im);
+      const loggedIn = /Logged in/i.test(res.stdout);
+      const email = emailMatch?.[1]?.trim() || undefined;
+      const tier = tierMatch?.[1]?.trim() || planMatch?.[1]?.trim() || undefined;
+      return {
+        email,
+        tier,
+        authMethodId: loggedIn ? "devin-browser" : undefined,
+      };
+    } catch {
+      return {};
+    }
   }
 
   private async readActiveGoogleAccount(): Promise<string | undefined> {
@@ -534,21 +600,25 @@ export class AcpAgentClient {
   }
 
   private async persistProviderSettings(partial: { authMethodId?: string; model?: string; setActiveProvider?: boolean }) {
+    const patch = {
+      ...(partial.authMethodId !== undefined ? { authMethodId: partial.authMethodId } : {}),
+      ...(partial.model !== undefined ? { model: partial.model } : {}),
+    };
+
     if (this.provider === "codex") {
       await saveSettings({
         ...(partial.setActiveProvider ? { provider: "codex" as const } : {}),
-        codex: {
-          ...(partial.authMethodId !== undefined ? { authMethodId: partial.authMethodId } : {}),
-          ...(partial.model !== undefined ? { model: partial.model } : {}),
-        },
+        codex: patch,
+      });
+    } else if (this.provider === "devin") {
+      await saveSettings({
+        ...(partial.setActiveProvider ? { provider: "devin" as const } : {}),
+        devin: patch,
       });
     } else {
       await saveSettings({
         ...(partial.setActiveProvider ? { provider: "antigravity" as const } : {}),
-        antigravity: {
-          ...(partial.authMethodId !== undefined ? { authMethodId: partial.authMethodId } : {}),
-          ...(partial.model !== undefined ? { model: partial.model } : {}),
-        },
+        antigravity: patch,
       });
     }
   }
@@ -576,6 +646,19 @@ export class AcpAgentClient {
         args: ["-y", "@agentclientprotocol/codex-acp", ...(cx.args || [])],
         settings,
       };
+    }
+
+    if (this.provider === "devin") {
+      const dv = settings.devin || {};
+      const command = dv.command || "devin";
+      const args = [...(dv.args || ["acp"])];
+      if (dv.cloud && !args.includes("--cloud")) {
+        args.push("--cloud");
+      }
+      if (dv.processModel && !args.includes("--process-model")) {
+        args.push("--process-model", dv.processModel);
+      }
+      return { command, args, settings };
     }
 
     const ag = settings.antigravity || {};
@@ -684,7 +767,7 @@ export class AcpAgentClient {
           protocolVersion: PROTOCOL_VERSION,
           clientInfo: {
             name: "kloudia-code",
-            version: pkg.version || "1.17.0",
+            version: pkg.version || "1.18.0",
           },
           clientCapabilities: {},
         }),
@@ -874,7 +957,8 @@ export class AcpAgentClient {
       const canFallbackInteractive =
         (this.provider === "antigravity" &&
           (methodId === "oauth-personal" || methodId === "oauth-business")) ||
-        (this.provider === "codex" && methodId === "chat-gpt");
+        (this.provider === "codex" && methodId === "chat-gpt") ||
+        (this.provider === "devin" && methodId === "devin-browser");
 
       if (canFallbackInteractive) {
         console.log(
@@ -915,7 +999,9 @@ export class AcpAgentClient {
     const [loginCmd, loginArgs] =
       this.provider === "codex"
         ? ["codex", ["login"]]
-        : [(await this.buildSpawnSpec()).command, ["acp", "--login"]];
+        : this.provider === "devin"
+          ? [(await this.buildSpawnSpec()).command, ["auth", "login"]]
+          : [(await this.buildSpawnSpec()).command, ["acp", "--login"]];
 
     await new Promise<void>((resolve, reject) => {
       const loginProc = spawn(loginCmd, loginArgs, {
@@ -947,6 +1033,7 @@ export class AcpAgentClient {
         signal
       );
       const resp: any = this.activeSession.newSessionResponse;
+      this.hasSessionModelsList = Boolean(resp?.models?.availableModels?.length);
       if (resp?.models?.availableModels) {
         this.availableModels = resp.models.availableModels;
       }
@@ -956,12 +1043,12 @@ export class AcpAgentClient {
       if (resp?.configOptions) {
         this.configOptions = this.normalizeConfigOptions(resp.configOptions);
       }
+      this.syncModelsFromConfigOptions();
       this.accountTier = this.extractTier(resp?._meta) || this.accountTier;
       await this.getAccountInfo();
 
       const settings = await loadSettings();
-      const savedModel =
-        this.provider === "codex" ? settings.codex?.model : settings.antigravity?.model;
+      const savedModel = settings[this.provider]?.model;
       if (savedModel && savedModel !== this.currentModelId) {
         try {
           await this.setModel(savedModel, false);
@@ -998,14 +1085,27 @@ export class AcpAgentClient {
       throw new Error("ACP session is not active.");
     }
 
-    await withTimeout(
-      this.connection.agent.request("session/set_model", {
-        sessionId: this.activeSession.sessionId,
-        modelId,
-      }),
-      15000,
-      `${this.displayName} set_model`
-    );
+    const modelCfg = this.getModelConfigOption();
+    if (!this.hasSessionModelsList && modelCfg) {
+      await this.setConfigOption(modelCfg.id, modelId, false);
+    } else {
+      try {
+        await withTimeout(
+          this.connection.agent.request("session/set_model", {
+            sessionId: this.activeSession.sessionId,
+            modelId,
+          }),
+          15000,
+          `${this.displayName} set_model`
+        );
+      } catch (err) {
+        if (modelCfg) {
+          await this.setConfigOption(modelCfg.id, modelId, false);
+        } else {
+          throw err;
+        }
+      }
+    }
     this.currentModelId = modelId;
 
     if (persist) {
@@ -1013,7 +1113,7 @@ export class AcpAgentClient {
     }
   }
 
-  async setConfigOption(configId: string, value: string): Promise<AcpConfigOption[]> {
+  async setConfigOption(configId: string, value: string, persistModel: boolean = true): Promise<AcpConfigOption[]> {
     if (!this.activeSession) {
       await this.ensureSession();
     }
@@ -1038,6 +1138,15 @@ export class AcpAgentClient {
         c.id === configId ? { ...c, currentValue: value } : c
       );
     }
+    this.syncModelsFromConfigOptions();
+
+    const updated = this.configOptions.find((c) => c.id === configId);
+    if (updated && (updated.category === "model" || updated.id === "model")) {
+      this.currentModelId = updated.currentValue;
+      if (persistModel) {
+        await this.persistProviderSettings({ model: updated.currentValue });
+      }
+    }
 
     return this.configOptions;
   }
@@ -1047,6 +1156,7 @@ export class AcpAgentClient {
     this.lastContextUsage = undefined;
     this.lastTurnUsage = undefined;
     this.totalTurnTokens = 0;
+    this.hasSessionModelsList = false;
     this.activeSession?.dispose();
     this.activeSession = null;
   }
@@ -1119,7 +1229,7 @@ export class AcpAgentClient {
         }
       }
     } else {
-      report.quotaError = "Codex ACP does not expose a separate CLI quota endpoint; live session/turn token metrics appear above once a prompt runs.";
+      report.quotaError = `${this.displayName} ACP does not expose a separate CLI quota endpoint; live session/turn token metrics appear above once a prompt runs.`;
     }
 
     return report;
@@ -1201,6 +1311,7 @@ export class AcpAgentClient {
       mode?: "build" | "plan";
       quiet?: boolean;
       resumeContext?: string;
+      extraBlocks?: ContentBlock[];
       callbacks?: AgentUiCallbacks;
     } = {}
   ): Promise<AcpPromptResult> {
@@ -1208,6 +1319,9 @@ export class AcpAgentClient {
     const silentConsole = Boolean(options.quiet || callbacks);
     const session = await this.ensureSession(options.mode || "build", options.signal);
     const blocks = await this.buildPromptBlocks(userPrompt);
+    if (options.extraBlocks && options.extraBlocks.length > 0) {
+      blocks.push(...options.extraBlocks);
+    }
 
     if (this.contextualizedSession !== session && options.resumeContext) {
       blocks.unshift({ type: "text", text: "Prior conversation notes for reference:\n" + options.resumeContext });
@@ -1370,6 +1484,12 @@ export class AcpAgentClient {
             cost: (update as any).cost ?? null,
             updatedAt: new Date().toISOString(),
           };
+        } else if ((update as any).sessionUpdate === "config_option_update") {
+          const nextOpts = this.normalizeConfigOptions((update as any).configOptions);
+          if (nextOpts.length > 0) {
+            this.configOptions = nextOpts;
+            this.syncModelsFromConfigOptions();
+          }
         }
       }
 
@@ -1401,7 +1521,7 @@ export class AcpAgentClient {
     }
 
     if (fullText && !silentConsole) {
-      const headerColor = this.provider === "codex" ? pc.green : pc.cyan;
+      const headerColor = getAcpProviderCliColor(this.provider);
       console.log(`\n${pc.bold(headerColor(`✦ ${this.displayName}`))}`);
       console.log(renderMarkdown(fullText));
     }

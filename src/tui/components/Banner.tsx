@@ -1,10 +1,11 @@
 import React from "react";
 import { Box, Text } from "ink";
 import os from "os";
+import type { ProviderType } from "../../settings";
 
 export interface BannerProps {
   version: string;
-  provider: "openai" | "antigravity" | "codex";
+  provider: ProviderType;
   model: string;
   accountEmail?: string;
   accountTier?: string;
@@ -29,9 +30,17 @@ export function Banner({
       ? "Antigravity (ACP)"
       : provider === "codex"
         ? "Codex (ACP)"
-        : "OpenAI API";
+        : provider === "devin"
+          ? "Devin (ACP)"
+          : "OpenAI API";
   const providerColor =
-    provider === "antigravity" ? "cyan" : provider === "codex" ? "green" : "magenta";
+    provider === "antigravity"
+      ? "cyan"
+      : provider === "codex"
+        ? "green"
+        : provider === "devin"
+          ? "blue"
+          : "magenta";
 
   return (
     <Box

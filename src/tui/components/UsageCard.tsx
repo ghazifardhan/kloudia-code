@@ -2,6 +2,7 @@ import React from "react";
 import { Box, Text } from "ink";
 import {
   formatResetCountdown,
+  getAcpProviderDisplayName,
   renderGraphicBar,
   type AcpUsageReport,
 } from "../../acp-client";
@@ -65,7 +66,7 @@ export function UsageCard({ report, openaiUsage }: UsageCardProps) {
 
         <Box marginTop={1}>
           <Text dimColor>
-            Tip: Run /usage antigravity or /usage codex to inspect ACP quota.
+            Tip: Run /usage antigravity, /usage codex, or /usage devin to inspect ACP quota.
           </Text>
         </Box>
       </Box>
@@ -74,9 +75,13 @@ export function UsageCard({ report, openaiUsage }: UsageCardProps) {
 
   if (!report) return null;
 
-  const isCodex = report.provider === "codex";
-  const borderColor = isCodex ? "green" : "cyan";
-  const providerLabel = isCodex ? "Codex" : "Antigravity";
+  const borderColor =
+    report.provider === "codex"
+      ? "green"
+      : report.provider === "devin"
+        ? "blue"
+        : "cyan";
+  const providerLabel = getAcpProviderDisplayName(report.provider);
   const accountSummary = [report.account.email, report.account.tier].filter(Boolean).join(" · ");
 
   return (

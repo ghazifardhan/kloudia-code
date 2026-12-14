@@ -1,9 +1,10 @@
 import React from "react";
 import { Box, Text } from "ink";
+import type { ProviderType } from "../../settings";
 
 export interface StatusBarProps {
   mode: "build" | "plan";
-  provider: "openai" | "antigravity" | "codex";
+  provider: ProviderType;
   model: string;
   effort?: string;
   accountEmail?: string;
@@ -26,9 +27,21 @@ export function StatusBar({
   expandedDetails = false,
 }: StatusBarProps) {
   const providerLabel =
-    provider === "antigravity" ? "Antigravity" : provider === "codex" ? "Codex" : "OpenAI";
+    provider === "antigravity"
+      ? "Antigravity"
+      : provider === "codex"
+        ? "Codex"
+        : provider === "devin"
+          ? "Devin"
+          : "OpenAI";
   const providerColor =
-    provider === "antigravity" ? "cyan" : provider === "codex" ? "green" : "magenta";
+    provider === "antigravity"
+      ? "cyan"
+      : provider === "codex"
+        ? "green"
+        : provider === "devin"
+          ? "blue"
+          : "magenta";
 
   return (
     <Box justifyContent="space-between" paddingX={1} gap={2}>
@@ -51,7 +64,7 @@ export function StatusBar({
             <Text color="blue">{effort}</Text>
           </Box>
         )}
-        {!effort && (provider === "antigravity" || provider === "codex") && accountTier && (
+        {!effort && provider !== "openai" && accountTier && (
           <Box flexShrink={0} gap={1}>
             <Text dimColor>·</Text>
             <Text dimColor>{accountTier}</Text>

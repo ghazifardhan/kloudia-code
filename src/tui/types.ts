@@ -1,4 +1,5 @@
 import type { AcpUsageReport } from "../acp-client";
+import type { ProviderType } from "../settings";
 import type { DiffSummary } from "./diff";
 
 export interface PermissionOption {
@@ -45,7 +46,7 @@ export type TranscriptEntry =
       id: string;
       kind: "banner";
       version: string;
-      provider: "openai" | "antigravity" | "codex";
+      provider: ProviderType;
       model: string;
       accountEmail?: string;
       accountTier?: string;
@@ -61,7 +62,7 @@ export type TranscriptEntry =
   | {
       id: string;
       kind: "assistant";
-      provider: "openai" | "antigravity" | "codex";
+      provider: ProviderType;
       model?: string;
       text: string;
       tools: ToolRunItem[];

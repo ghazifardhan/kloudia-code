@@ -3,7 +3,7 @@ import { join, dirname } from "path";
 import { readFile, writeFile, mkdir } from "fs/promises";
 import { existsSync } from "fs";
 
-export type ProviderType = "openai" | "antigravity" | "codex";
+export type ProviderType = "openai" | "antigravity" | "codex" | "devin";
 
 export interface AntigravitySettings {
   command?: string;
@@ -22,6 +22,15 @@ export interface CodexSettings {
   model?: string;
 }
 
+export interface DevinSettings {
+  command?: string;
+  args?: string[];
+  authMethodId?: string;
+  model?: string;
+  cloud?: boolean;
+  processModel?: "daemon" | "in-process";
+}
+
 export interface Settings {
   provider?: ProviderType;
   apiKey?: string;
@@ -32,14 +41,18 @@ export interface Settings {
   autoCompress?: boolean;
   antigravity?: AntigravitySettings;
   codex?: CodexSettings;
+  devin?: DevinSettings;
 }
 
-const SETTINGS_PATH = join(homedir(), ".config", "kloudia", "settings.json");
+function getSettingsPath(): string {
+  return process.env.KLOUDIA_SETTINGS_PATH || join(homedir(), ".config", "kloudia", "settings.json");
+}
 
 async function readRawSettings(): Promise<Settings> {
   try {
-    if (existsSync(SETTINGS_PATH)) {
-      return JSON.parse(await readFile(SETTINGS_PATH, "utf-8"));
+    const settingsPath = getSettingsPath();
+    if (existsSync(settingsPath)) {
+      return JSON.parse(await readFile(settingsPath, "utf-8"));
     }
   } catch {}
   return {};
@@ -72,6 +85,14 @@ export async function loadSettings(): Promise<Settings> {
       authMethodId: fileSettings.codex?.authMethodId,
       model: fileSettings.codex?.model,
     },
+    devin: {
+      command: fileSettings.devin?.command || "devin",
+      args: fileSettings.devin?.args || ["acp"],
+      authMethodId: fileSettings.devin?.authMethodId,
+      model: fileSettings.devin?.model,
+      cloud: fileSettings.devin?.cloud ?? false,
+      processModel: fileSettings.devin?.processModel,
+    },
   };
 }
 
@@ -86,7 +107,11 @@ export async function saveSettings(partial: Partial<Settings>): Promise<void> {
     codex: partial.codex
       ? { ...existing.codex, ...partial.codex }
       : existing.codex,
+    devin: partial.devin
+      ? { ...existing.devin, ...partial.devin }
+      : existing.devin,
   };
-  await mkdir(dirname(SETTINGS_PATH), { recursive: true });
-  await writeFile(SETTINGS_PATH, JSON.stringify(merged, null, 2), "utf-8");
+  const settingsPath = getSettingsPath();
+  await mkdir(dirname(settingsPath), { recursive: true });
+  await writeFile(settingsPath, JSON.stringify(merged, null, 2), "utf-8");
 }

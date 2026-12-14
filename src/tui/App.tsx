@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Box, Static, Text, useApp, useInput } from "ink";
 import OpenAI from "openai";
 import path from "path";
-import { AcpAgentClient, type AcpProviderId } from "../acp-client";
+import { AcpAgentClient, getAcpProviderDisplayName, type AcpProviderId } from "../acp-client";
 import { runCliTurn } from "../turn";
 import { compressContext, estimateTokenCount } from "../compressor";
 import {
@@ -73,19 +73,25 @@ interface ActiveModalState {
 }
 
 function isAcpProvider(p: ProviderType): p is AcpProviderId {
-  return p === "antigravity" || p === "codex";
+  return p === "antigravity" || p === "codex" || p === "devin";
 }
 
 function getProviderDisplayName(p: ProviderType): string {
-  if (p === "antigravity") return "Antigravity";
-  if (p === "codex") return "Codex";
-  return "OpenAI";
+  return isAcpProvider(p) ? getAcpProviderDisplayName(p) : "OpenAI";
 }
 
 function getProviderColor(p: ProviderType): string {
   if (p === "antigravity") return "cyan";
   if (p === "codex") return "green";
+  if (p === "devin") return "blue";
   return "magenta";
+}
+
+function getDefaultModelLabel(p: ProviderType, settings: Settings, override?: string): string {
+  if (isAcpProvider(p)) {
+    return override || settings[p]?.model || `${p} (acp)`;
+  }
+  return override || settings.model || "gpt-4o";
 }
 
 interface PendingPermissionState {
@@ -144,15 +150,9 @@ export function App({
       .map((m) => m.content)
   );
 
-  const [displayModel, setDisplayModel] = useState<string>(() => {
-    if (initialProvider === "antigravity") {
-      return cliModel || initialSettings.antigravity?.model || "antigravity (acp)";
-    }
-    if (initialProvider === "codex") {
-      return cliModel || initialSettings.codex?.model || "codex (acp)";
-    }
-    return cliModel || initialSettings.model || "gpt-4o";
-  });
+  const [displayModel, setDisplayModel] = useState<string>(() =>
+    getDefaultModelLabel(initialProvider, initialSettings, cliModel)
+  );
 
   const getOrCreateAcpClient = useCallback(async (target: AcpProviderId): Promise<AcpAgentClient> => {
     const existing = acpClientRef.current;
@@ -397,8 +397,8 @@ export function App({
       { value: "/model", description: "Select or switch active model" },
       { value: "/effort", description: "Set reasoning/thinking effort (ACP)" },
       { value: "/config", description: "Configure ACP session options (effort, fast-mode, mode)" },
-      { value: "/provider", description: "Switch provider (antigravity | codex | openai)" },
-      { value: "/login", description: "Authenticate with Antigravity or Codex via ACP" },
+      { value: "/provider", description: "Switch provider (antigravity | codex | devin | openai)" },
+      { value: "/login", description: "Authenticate with Antigravity, Codex, or Devin via ACP" },
       { value: "/usage", description: "Check ACP account quota & session token usage" },
       { value: "/plan", description: "Switch to Read-Only PLAN mode (Shift+Tab)" },
       { value: "/build", description: "Switch to full BUILD mode (Shift+Tab)" },
@@ -743,7 +743,7 @@ export function App({
         if (!isAcpProvider(nextProvider)) {
           await acpClientRef.current?.close();
           acpClientRef.current = null;
-          setDisplayModel(settingsRef.current.model || "gpt-4o");
+          setDisplayModel(getDefaultModelLabel(nextProvider, settingsRef.current));
           setAccountEmail(undefined);
           setAccountTier(undefined);
           setEffort(undefined);
@@ -751,11 +751,7 @@ export function App({
           setAccountEmail(undefined);
           setAccountTier(undefined);
           setEffort(undefined);
-          setDisplayModel(
-            nextProvider === "codex"
-              ? settingsRef.current.codex?.model || "codex (acp)"
-              : settingsRef.current.antigravity?.model || "antigravity (acp)"
-          );
+          setDisplayModel(getDefaultModelLabel(nextProvider, settingsRef.current));
         }
         setProvider(nextProvider);
         await saveSettings({ provider: nextProvider });
@@ -974,7 +970,7 @@ export function App({
 
       if (trimmed === "/effort" || trimmed.startsWith("/effort ")) {
         if (!isAcpProvider(provider)) {
-          pushNotice("warn", "/effort is available for Antigravity and Codex ACP providers.");
+          pushNotice("warn", "/effort is available for ACP providers (antigravity, codex, devin).");
           return;
         }
         const arg = trimmed.replace(/^\/effort\s*/, "").trim();
@@ -1014,7 +1010,7 @@ export function App({
 
       if (trimmed === "/config") {
         if (!isAcpProvider(provider)) {
-          pushNotice("warn", "/config is available for Antigravity and Codex ACP providers.");
+          pushNotice("warn", "/config is available for ACP providers (antigravity, codex, devin).");
           return;
         }
         try {
@@ -1199,22 +1195,20 @@ export function App({
 
       if (trimmed === "/provider" || trimmed.startsWith("/provider ")) {
         const arg = trimmed.replace(/^\/provider\s*/, "").trim();
-        if (arg === "openai" || arg === "antigravity" || arg === "codex") {
+        if (arg === "openai" || arg === "antigravity" || arg === "codex" || arg === "devin") {
           setActiveModal(null);
           if (!isAcpProvider(arg)) {
             await acpClientRef.current?.close();
             acpClientRef.current = null;
-            setDisplayModel(settingsRef.current.model || "gpt-4o");
+            setDisplayModel(getDefaultModelLabel(arg, settingsRef.current));
             setAccountEmail(undefined);
             setAccountTier(undefined);
+            setEffort(undefined);
           } else {
             setAccountEmail(undefined);
             setAccountTier(undefined);
-            setDisplayModel(
-              arg === "codex"
-                ? settingsRef.current.codex?.model || "codex (acp)"
-                : settingsRef.current.antigravity?.model || "antigravity (acp)"
-            );
+            setEffort(undefined);
+            setDisplayModel(getDefaultModelLabel(arg, settingsRef.current));
           }
           setProvider(arg);
           await saveSettings({ provider: arg });
@@ -1261,6 +1255,12 @@ export function App({
               isCurrent: provider === "codex",
             },
             {
+              value: "devin",
+              label: "Devin (ACP)",
+              description: "Connect via devin acp",
+              isCurrent: provider === "devin",
+            },
+            {
               value: "openai",
               label: "OpenAI API",
               description: settingsRef.current.baseUrl || "https://api.openai.com/v1",
@@ -1274,9 +1274,9 @@ export function App({
       if (trimmed === "/usage" || trimmed.startsWith("/usage ")) {
         const arg = trimmed.replace(/^\/usage\s*/, "").trim().toLowerCase();
         const explicitTarget: AcpProviderId | undefined =
-          arg === "antigravity" || arg === "codex" ? arg : undefined;
+          arg === "antigravity" || arg === "codex" || arg === "devin" ? arg : undefined;
         if (arg && !explicitTarget) {
-          pushNotice("warn", "Usage: /usage [antigravity | codex]");
+          pushNotice("warn", "Usage: /usage [antigravity | codex | devin]");
           return;
         }
 
@@ -1339,7 +1339,7 @@ export function App({
         let targetProvider: AcpProviderId = isAcpProvider(provider) ? provider : "antigravity";
         let methodArg: string | undefined;
 
-        if (parts[0] === "codex" || parts[0] === "antigravity") {
+        if (parts[0] === "codex" || parts[0] === "antigravity" || parts[0] === "devin") {
           targetProvider = parts[0];
           methodArg = parts[1];
         } else {
@@ -1546,12 +1546,9 @@ export function App({
   }, [isBooting, isStreaming, queuedPrompts, handleSubmit]);
 
   const activeColor = getProviderColor(provider);
-  const activeHeader =
-    provider === "antigravity"
-      ? "✦ Antigravity"
-      : provider === "codex"
-        ? "✦ Codex"
-        : "✦ Kloudia";
+  const activeHeader = isAcpProvider(provider)
+    ? `✦ ${getProviderDisplayName(provider)}`
+    : "✦ Kloudia";
 
   const liveThoughtLines = useMemo(() => {
     if (!liveThought.trim()) return [];

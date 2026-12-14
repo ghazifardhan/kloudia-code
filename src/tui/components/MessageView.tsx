@@ -162,9 +162,17 @@ export function MessageView({
       ? "✦ Antigravity"
       : entry.provider === "codex"
         ? "✦ Codex"
-        : "✦ Kloudia";
+        : entry.provider === "devin"
+          ? "✦ Devin"
+          : "✦ Kloudia";
   const labelColor =
-    entry.provider === "antigravity" ? "cyan" : entry.provider === "codex" ? "green" : "magenta";
+    entry.provider === "antigravity"
+      ? "cyan"
+      : entry.provider === "codex"
+        ? "green"
+        : entry.provider === "devin"
+          ? "blue"
+          : "magenta";
   const rendered = entry.text.trim() ? renderMarkdown(entry.text) : "";
   const thoughtLines = entry.thoughtPreview?.trim()
     ? getPreviewLines(entry.thoughtPreview, 12)
