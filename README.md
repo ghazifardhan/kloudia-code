@@ -1,6 +1,6 @@
 # Kloudia Code (`kloudia`)
 
-An AI Coding Agent CLI Harness featuring multi-agent orchestration, real-time streaming completions, skills discovery engine, interactive TUI, session persistence, and project instruction memory injection.
+An AI Coding Agent CLI Harness featuring an interactive Ink TUI, **Agent Client Protocol (ACP)** support for **Devin**, **Codex**, and **Antigravity**, an **OpenAI-compatible HTTP API server** with a built-in background daemon, multi-agent orchestration, skills discovery, session persistence, and project memory injection.
 
 ---
 
@@ -12,95 +12,214 @@ An AI Coding Agent CLI Harness featuring multi-agent orchestration, real-time st
 npm i -g kloudia-code
 ```
 
-After installation, launch the CLI harness from any project directory:
+Launch the interactive TUI from any project directory:
 
 ```bash
 kloudia
+```
+
+Or launch directly with a specific provider:
+
+```bash
+kloudia --provider devin
+kloudia --provider codex
+kloudia --provider antigravity
+kloudia --provider openai
 ```
 
 ---
 
 ## 🚀 Features
 
-- **Multi-Agent Orchestration**: Orchestrator agent delegates complex tasks to isolated sub-agents via dynamic `task` calls.
-- **Custom OpenAI-Compatible Endpoints**: Works with OpenAI, Ollama, LocalAI, vLLM, or any OpenAI-compatible provider.
-- **Real-Time Streaming & Formatting**: Token-by-token streaming response rendered with ANSI Markdown syntax highlighting.
-- **Interactive TUI**: Non-blocking real-time slash (`/`) command autocomplete, custom spinners, and keyboard-driven permission modals (`[Yes / Always Allow / No]`).
-- **Skills Engine Integration**: Auto-discovers `SKILL.md` instruction files globally (`~/.agents/skills`, `~/.config/kloudia/skills`) and locally (`.kloudia/skills`).
-- **Session Persistence**: Auto-saves conversation turns to disk per session ID. Easily list and resume sessions anytime.
-- **Project Memory Injection**: Auto-loads `.kloudia/MEMORY.md`, `CLAUDE.md`, or `AGENTS.md` into the system prompt context.
-- **Code search** uses ripgrep (`rg` on PATH) to find a regex or identifier and return up to 50 matching lines, with paths and line numbers. Available to the built-in agent and its sub-agents.
-- **Startup** accepts typing while project files, skills, and the ACP connection load. Press Enter to queue input during connection or Esc to cancel the queue.
-- **Session summaries** retain the last three completed turns with task, outcome, changed files, and verification. Kloudia supplies this context on the first prompt of a resumed ACP connection.
-- **Related tests** compare Git working tree changes before and after each build turn. Kloudia offers matching JS/TS tests in the same package, matching pytest files, and Go package tests. The transcript shows the command and outcome. Noninteractive runs report tests that require approval.
-- **Core Native Toolset**: Integrated capabilities for `read_file`, `write_file`, `edit_file`, `bash`, `ls`, `cd`, `git`, `task`, and `skill`.
+- **Interactive Ink TUI**: Real-time token streaming, collapsible thinking traces & tool call trees (`Ctrl+O`), command palette (`Ctrl+P`), mid-turn prompt queueing, `@` file tagging, `/` slash command autocomplete, and interactive permission modals (`[Yes / Always Allow / No]`).
+- **ACP Client Providers (`devin`, `codex`, `antigravity`)**:
+  - **Devin CLI** (`devin acp`) with account/tier detection (`devin auth status`), browser login fallback (`devin auth login`), and `configOptions`-based model & reasoning effort switching.
+  - **Codex** (`codex-acp` / `@agentclientprotocol/codex-acp`) with ChatGPT account/plan detection and model/effort switching.
+  - **Antigravity** (`agy acp --stdio`) with OAuth login, model/effort/config options, and quota reporting (`/usage`).
+- **OpenAI-Compatible HTTP API Server (`kloudia serve`)**:
+  - Exposes `/v1/chat/completions` (both non-streaming JSON and SSE streaming with `reasoning_content` & usage), `/v1/models`, `/v1/models/:id`, and `/health`.
+  - Dynamic provider & model routing via `<provider>/<model-id>` (`devin/...`, `codex/...`, `antigravity/...`).
+  - **Built-in Background Daemon**: `kloudia serve start|status|stop|restart|logs` (or `-d` / `--daemon`) without needing `nohup` or `systemd`/`launchd`.
+  - **Tailscale Support**: `--host tailscale` auto-detects your active Tailscale IPv4 (`100.64.0.0/10`) for private tailnet access.
+- **OpenAI-Compatible Upstream Endpoints**: Works directly with OpenAI, Ollama, LocalAI, vLLM, or any custom `OPENAI_BASE_URL`.
+- **PLAN & BUILD Modes (`Shift+Tab`)**: Toggle between read-only architectural planning (`PLAN`) and full tool execution (`BUILD`).
+- **Multi-Agent Orchestration**: Built-in orchestrator delegates sub-tasks via `task` tool calls.
+- **Code Search & Related-Test Verification**: Uses ripgrep (`rg`) for fast symbol/regex search and compares Git working tree changes before/after build turns to run or suggest matching JS/TS, pytest, or Go tests.
+- **Skills Engine & Project Memory**: Auto-discovers `SKILL.md` files (`~/.agents/skills`, `~/.config/kloudia/skills`, `.kloudia/skills`) and injects `.kloudia/MEMORY.md`, `CLAUDE.md`, or `AGENTS.md` into context.
+- **Session Persistence & Context Compression**: Workspace-scoped session auto-save/resume, rolling work summaries on resumed ACP sessions, interactive `/context` manager, and `/compact`.
+- **Core Native Toolset**: `read_file`, `write_file`, `edit_file`, `bash`, `ls`, `cd`, `git`, `task`, and `skill`.
+
+---
+
+## 🔌 ACP Providers
+
+Authenticate or check account/quota status for any ACP provider:
+
+```bash
+# Authenticate via ACP
+kloudia login devin
+kloudia login codex
+kloudia login antigravity
+
+# Inspect quota & usage
+kloudia usage devin
+kloudia usage codex
+kloudia usage antigravity
+```
+
+You can also switch providers, models, and reasoning effort live inside the TUI with `/provider`, `/model`, `/effort`, `/config`, `/login`, and `/usage`.
+
+---
+
+## 🌐 OpenAI-Compatible API Server (`kloudia serve`)
+
+Expose Kloudia's ACP providers (`devin`, `codex`, `antigravity`) as a standard OpenAI-compatible HTTP endpoint for SDKs, IDE extensions, or routers.
+
+### Foreground Mode
+
+```bash
+kloudia serve --port 8787 --provider devin --api-key "your-secret-token"
+```
+
+### Built-in Background Daemon & Tailscale
+
+```bash
+# Start in background (auto-binds to your Tailscale IPv4 if connected)
+kloudia serve start --host tailscale --port 8787 --provider devin --api-key "your-secret-token"
+# or using -d / --daemon:
+kloudia serve -d --host tailscale --port 8787 --provider devin --api-key "your-secret-token"
+
+# Manage the background server
+kloudia serve status
+kloudia serve logs -n 50      # add -f to follow live logs
+kloudia serve restart
+kloudia serve stop
+```
+
+### Server Options
+
+- `--port, -P <port>`: Port to listen on (default: `8787` or `KLOUDIA_PORT`)
+- `--host, -H <host>`: Host to bind (`127.0.0.1`, `0.0.0.0`, explicit IP, or `tailscale`)
+- `--provider, -p <provider>`: Default ACP provider (`devin` | `codex` | `antigravity`)
+- `--model, -m <model>`: Default model ID for the default provider
+- `--mode <build|plan>`: Default ACP session mode (`build` by default)
+- `--permission-mode <auto|reject>`: Headless ACP tool permission handling (`auto` by default)
+- `--api-key <key>`: Optional Bearer token (or `KLOUDIA_API_KEY` env var)
+- `--daemon, -d`: Run in background
+
+### Endpoints & Model Routing
+
+- `GET /health` — Server status & active providers
+- `GET /v1/models` — Lists provider aliases (`devin`, `codex`, `antigravity`) and discovered `<provider>/<model-id>` entries
+- `GET /v1/models/:id` — Retrieve a single model entry
+- `POST /v1/chat/completions` — Chat completions (streaming & non-streaming, multimodal base64 `image_url`, optional `reasoning_effort`, and `X-Kloudia-Mode` / `X-Kloudia-Session-Id` headers)
+
+Example `curl` request:
+
+```bash
+curl -N http://127.0.0.1:8787/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer your-secret-token" \
+  -d '{
+    "model": "devin/claude-opus-5-5-medium",
+    "stream": true,
+    "messages": [
+      {"role": "user", "content": "Explain ACP in two sentences."}
+    ]
+  }'
+```
 
 ---
 
 ## ⚙️ Configuration
 
-Create or update your global settings file at `~/.config/kloudia/settings.json`:
+Global settings are stored at `~/.config/kloudia/settings.json`:
 
 ```json
 {
+  "provider": "devin",
   "apiKey": "your-openai-api-key",
   "baseUrl": "https://api.openai.com/v1",
-  "model": "gpt-4o"
+  "model": "gpt-4o",
+  "devin": {
+    "command": "devin",
+    "args": ["acp"],
+    "cloud": false
+  },
+  "codex": {
+    "model": "gpt-5.6-terra[medium]"
+  },
+  "antigravity": {
+    "command": "agy",
+    "args": ["acp", "--stdio"]
+  }
 }
 ```
 
-*Note: Environment variables (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`) override settings file values.*
+### Environment Variables
+
+- `KLOUDIA_PROVIDER`: Default provider (`openai`, `antigravity`, `codex`, `devin`)
+- `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`: Override OpenAI-compatible upstream config
+- `KLOUDIA_HOST`, `KLOUDIA_PORT`, `KLOUDIA_API_KEY`: Defaults for `kloudia serve`
+- `KLOUDIA_SESSIONS_DIR`, `KLOUDIA_SETTINGS_PATH`, `KLOUDIA_SERVE_STATE_PATH`, `KLOUDIA_SERVE_LOG_PATH`: Custom storage paths
 
 ---
 
-## 💻 Usage & Commands
+## 💻 CLI Usage & Commands
 
-### Interactive REPL Mode
+### Interactive TUI
 
-Kloudia opens the most recently updated session in the current Git worktree. Outside Git, it uses the current directory. If there is no matching session, Kloudia starts a new one. Use `kloudia --new` to start fresh at any time.
+Kloudia resumes the most recently updated session for the current Git worktree (or working directory outside Git). Pass `--new` (`-n`) to start fresh:
 
 ```bash
 kloudia
+kloudia --new
+kloudia --provider devin --model swe-2-flash-medium
 ```
 
-### Direct Single-Shot Execution
-
-One-shot prompts start with a fresh session by default. Pass `--resume <session_id>` to select a saved session explicitly.
+### One-Shot Non-Interactive Execution
 
 ```bash
 kloudia "Inspect index.ts and fix failing tests"
+kloudia --provider codex "Summarize recent git changes"
 ```
 
-### Resume Session
-
-Older sessions without workspace metadata remain available through `kloudia sessions`, `/sessions`, and `--resume`.
+### Other CLI Commands
 
 ```bash
-kloudia --resume <session_id>
-# or
-kloudia -r <session_id>
+kloudia --resume <session_id>   # Resume a saved session (-r)
+kloudia sessions                # List saved sessions
+kloudia review [target]         # Run AI code review on git diff
+kloudia acp                     # Run Kloudia itself as an ACP stdio server
+kloudia setup zed               # Configure Zed editor ACP integration
 ```
 
-### List Saved Sessions
-```bash
-kloudia sessions
-```
+### TUI Keyboard Shortcuts & Slash Commands
 
-### REPL Slash Commands
-Type `/` inside REPL to trigger the interactive completion menu:
-- `/quit`: Save session and exit.
-- `/clear`: Clear terminal screen.
-- `/sessions`: List saved session IDs.
-- `/<skill_name>`: Execute a specific loaded skill (e.g. `/grill-with-docs`, `/code-review`).
+- `Shift+Tab`: Toggle `BUILD` / `PLAN` mode
+- `Ctrl+P`: Open command palette
+- `Ctrl+O`: Expand/collapse thinking trace & tool outputs
+- `Ctrl+J`: Insert newline
+- `Esc`: Cancel active stream or clear queued prompts
+
+Slash commands inside the TUI:
+- `/model`, `/effort`, `/config`: Select model, thinking effort, and ACP session config
+- `/provider`: Switch between `antigravity`, `codex`, `devin`, and `openai`
+- `/login`, `/usage`: Authenticate with ACP providers or view quota & token usage
+- `/plan`, `/build`: Switch between read-only planning and full build mode
+- `/context`, `/tag <path>`, `/untag <path>`, `/compact`: Manage tagged files and compress history
+- `/copy`, `/diff`, `/review`: Copy responses/code blocks, view git diff, or run AI code review
+- `/new`, `/sessions`, `/reset-permissions`, `/clear`, `/help`, `/quit`
+- `/<skill_name>`: Run any discovered `SKILL.md` skill
 
 ---
 
 ## 🛠️ Built With
 
-- **Runtime**: [Bun](https://bun.sh)
-- **UI Frameworks**: `@clack/prompts`, `inquirer`, `picocolors`
-- **Markdown Renderer**: `marked`, `marked-terminal`
-- **LLM Engine**: `openai` SDK
+- **Runtime**: [Bun](https://bun.sh) & Node.js
+- **UI**: `ink`, `react`, `inquirer`, `picocolors`
+- **Protocol & AI**: `@agentclientprotocol/sdk`, `openai` SDK
+- **Markdown**: `marked`, `marked-terminal`
 
 ---
 
